@@ -2,6 +2,94 @@
 set -Eeuo pipefail
 umask 077
 die() { echo "错误：$*" >&2; exit 1; }
+set +x
+conf=/etc/tsubasa/tun.env
+unit=/etc/systemd/system/tsubasa.service
+meta=/etc/tsubasa/node
+mode=install
+host='' name='' port=''
+while (($#)); do
+  case $1 in
+    install) ;;
+    --show-link|--verify) mode=$1 ;;
+    --host|--name|--port)
+      [[ -n ${2:-} ]] || die "$1 缺少参数"
+      case $1 in
+        --host) host=$2 ;;
+        --name) name=$2 ;;
+        --port) port=$2 ;;
+      esac
+      shift ;;
+    *) die "用法：bash install.sh [--show-link | --verify] [--name 名称] [--host 地址] [--port 端口]" ;;
+  esac
+  shift
+done
+valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$1 <= 65535)); }
+ipv4() {
+  local a b c d
+  [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  IFS=. read -r a b c d <<< "$1"
+  ((10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255))
+}
+valid_host() {
+  local label
+  local -a labels
+  if [[ $1 =~ ^[0-9.]+$ ]]; then ipv4 "$1"; return; fi
+  [[ ${#1} -le 253 && $1 != *. && $1 == *.* && $1 != *..* ]] || return 1
+  IFS=. read -ra labels <<< "$1"
+  for label in "${labels[@]}"; do
+    [[ $label =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || return 1
+  done
+}
+encode() {
+  local LC_ALL=C i char
+  for ((i=0;i<${#1};i++)); do
+    char=${1:i:1}
+    case $char in
+      [a-zA-Z0-9.~_-]) printf '%s' "$char" ;;
+      *) printf '%%%02X' "'$char" ;;
+    esac
+  done
+}
+show_link() {
+  local addr=$host url
+  if [[ -z $addr ]]; then
+    for url in https://api.ipify.org https://ipv4.icanhazip.com; do
+      addr=$(curl -q -4fsS --noproxy '*' --max-time 6 --max-filesize 64 "$url" 2>/dev/null) || { addr=''; continue; }
+      if ipv4 "$addr"; then break; fi
+    done
+    ipv4 "$addr" || { echo '无法获取公网 IPv4，请用 --show-link --host 公网IP 重试。' >&2; return 1; }
+  fi
+  printf 'Yamabiko 导入链接（包含密码，请勿分享）\n'
+  printf 'tsubasa://%s@%s:%s?transport=udp&obfs=tls#%s\n' "$key" "$addr" "$port" "$(encode "$name")"
+}
+[[ -z $port ]] || valid_port "$port" || die "端口须为 1 到 65535 的整数"
+[[ -z $host ]] || valid_host "$host" || die "请填写 IPv4 或域名，不含协议和端口"
+[[ ! $name =~ [[:cntrl:]] ]] || die "名称不能含控制字符"
+if [[ $mode == --show-link ]]; then
+  [[ $EUID == 0 && -r $conf && -r $unit ]] || die "请在已安装本脚本服务的机器上以 root 运行"
+  [[ -z $port ]] || die "--show-link 自动读取服务端口，请勿指定 --port"
+  if [[ -f $meta ]]; then
+    mapfile -t saved < "$meta"
+    name=${name:-${saved[0]:-}}
+    host=${host:-${saved[1]:-}}
+  fi
+  name=${name:-Tsubasa}
+  [[ -z $host ]] || valid_host "$host" || die "保存的主机名无效"
+  key=''
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^TSUBASA_PASSWORD=([a-fA-F0-9]{64})$ ]]; then key=${BASH_REMATCH[1]}; fi
+  done < "$conf"
+  [[ -n $key ]] || die "未找到本脚本生成的密码"
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line == ExecStart=* && $line =~ [[:space:]]-listen[[:space:]]+:([0-9]+)([[:space:]]|$) ]]; then port=${BASH_REMATCH[1]}; fi
+  done < "$unit"
+  valid_port "$port" || die "无法识别服务端口"
+  show_link || exit 1
+  exit 0
+fi
+port=${port:-15300}
+name=${name:-Tsubasa}
 version=300.04
 case "$(uname -m)" in
   x86_64) arch=amd64; sum=d6d3a817e24f5a1f6e6ccf08e04dc22295f512fec466c1eb5865aa8566327be4 ;;
@@ -18,7 +106,7 @@ fetch() {
 }
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-case ${1:-install} in
+case $mode in
   --verify) fetch; echo "下载和校验通过，未安装。"; exit 0 ;;
   install) ;;
   *) die "用法：bash install.sh [--verify]" ;;
@@ -26,8 +114,6 @@ esac
 [[ $EUID == 0 ]] || die "请使用 root 运行"
 [[ -d /run/systemd/system && -c /dev/net/tun ]] || die "需要 systemd 和 /dev/net/tun"
 bin=/usr/local/bin/tsubasa-tun
-unit=/etc/systemd/system/tsubasa.service
-conf=/etc/tsubasa/tun.env
 exec 9>/run/tsubasa-install.lock
 flock -n 9 || die "已有安装正在运行"
 for path in "$bin" "$unit" /etc/tsubasa; do
@@ -47,8 +133,8 @@ fi
 for c in curl openssl ip ss iptables sha256sum tar systemctl; do
   command -v "$c" >/dev/null || die "缺少 $c"
 done
-busy=$(ss -Hlun 'sport = :15300')
-[[ -z $busy ]] || die "UDP 15300 已占用"
+busy=$(ss -Hlun "sport = :$port")
+[[ -z $busy ]] || die "UDP $port 已占用"
 routes=$(ip -4 route show match 10.9.0.0/24)
 [[ -z $(grep -v '^default ' <<< "$routes") ]] || die "10.9.0.0/24 与已有路由冲突"
 [[ -z $(ip -4 route show root 10.9.0.0/24) ]] || die "隧道网段已占用"
@@ -57,7 +143,7 @@ key=$(openssl rand -hex 32)
 rollback() {
   trap - ERR
   systemctl disable --now tsubasa.service >/dev/null 2>&1 || true
-  rm -f -- "$unit" "$bin" "$conf"
+  rm -f -- "$unit" "$bin" "$conf" "$meta"
   rmdir /etc/tsubasa 2>/dev/null || true
   systemctl daemon-reload || true
   die "启动失败，已回滚安装文件。查看 journalctl -u tsubasa"
@@ -65,8 +151,9 @@ rollback() {
 mkdir -m 700 /etc/tsubasa
 trap rollback ERR
 printf 'TSUBASA_PASSWORD=%s\n' "$key" > "$conf"
+printf '%s\n%s\n' "$name" "$host" > "$meta"
 install -D -m 755 "$tmp/$pkg/tsubasa-tun" "$bin"
-cat > "$unit" <<'UNIT'
+cat > "$unit" <<UNIT
 [Unit]
 Description=Tsubasa 300.04
 After=network-online.target
@@ -74,7 +161,7 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=/etc/tsubasa/tun.env
-ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :15300 -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
+ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :$port -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams
 Restart=on-failure
 RestartSec=5
 
@@ -87,7 +174,7 @@ systemctl enable --now tsubasa.service
 sleep 3
 systemctl is-active --quiet tsubasa.service
 pid=$(systemctl show -p MainPID --value tsubasa.service)
-ss -Hlunp 'sport = :15300' | grep -F "pid=$pid," >/dev/null
+ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
 trap - ERR
-echo "Tsubasa $version 已启动，监听 UDP 15300。请核对防火墙和云安全组。"
-echo "仅在私密终端查看客户端密码：cat $conf"
+echo "Tsubasa $version 已启动，监听 UDP $port。请核对防火墙和云安全组。"
+show_link || echo "服务已安装，稍后可用 --show-link 查看链接。"
