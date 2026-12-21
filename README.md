@@ -21,6 +21,17 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 
 复制整条链接，在 **Yamabiko GUI → Settings** 的节点编辑区粘贴并保存。按界面提示重启核心，保留本机的 `socks-listen` 和 `control` 设置。
 
+## ③ 一键卸载
+
+> [!WARNING]
+> 请在目标 VPS 上以 **root** 单独执行。**无需二次确认**，会立即断开连接并删除节点密码。如需保留配置，请改用下方「服务管理」中的停止命令。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --uninstall
+```
+
+脚本会停止服务、取消开机自启，删除服务文件、程序、`tun.env` 和 `node`，仅在配置目录为空时移除目录。系统依赖、防火墙和云安全组规则会保留，请按需关闭对应的 UDP 端口。
+
 ---
 
 ## 安装前检查
