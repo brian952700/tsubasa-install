@@ -8,8 +8,41 @@ unit=/etc/systemd/system/tsubasa.service
 meta=/etc/tsubasa/node
 mode=install
 host='' name='' port=''
+bin=/usr/local/bin/tsubasa-tun
+lock_service() {
+  exec 9>/run/tsubasa-install.lock
+  flock -n 9 || die "已有安装或卸载正在运行，或缺少 flock"
+}
+if [[ ${1:-} == --uninstall && $# == 1 ]]; then
+  [[ $EUID == 0 ]] || die "请使用 root 运行"
+  lock_service
+  [[ ! -L /etc/tsubasa ]] || die "配置目录是符号链接，已取消卸载"
+  for path in "$unit" "$bin" "$conf" "$meta"; do
+    [[ ! -L $path && ( ! -e $path || -f $path ) ]] || die "路径异常：$path"
+  done
+  if [[ ! -f $unit ]]; then
+    [[ ! -e $bin && ! -e $conf && ! -e $meta ]] || die "缺少服务文件，保留剩余文件供手动检查"
+    echo "未发现本脚本安装的 Tsubasa，无需卸载。"
+    exit 0
+  fi
+  grep -Fxq "EnvironmentFile=$conf" "$unit" &&
+    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-9]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams$' "$unit" ||
+    die "服务配置与本脚本不匹配，已取消卸载"
+  [[ $(systemctl show -p FragmentPath --value tsubasa.service) == "$unit" ]] || die "服务来源异常"
+  systemctl disable --now tsubasa.service
+  state=$(systemctl show -p ActiveState --value tsubasa.service)
+  [[ $state == inactive || $state == failed ]] || die "服务尚未停止，已保留文件"
+  rm -f -- "$bin" "$conf" "$meta" "$unit"
+  if [[ -d /etc/tsubasa ]]; then
+    rmdir /etc/tsubasa 2>/dev/null || echo "已保留非空或无法移除的配置目录"
+  fi
+  systemctl daemon-reload
+  echo "Tsubasa 已卸载。请自行检查防火墙和云安全组。"
+  exit 0
+fi
 while (($#)); do
   case $1 in
+    --uninstall) die "--uninstall 必须单独使用" ;;
     install) ;;
     --show-link|--verify) mode=$1 ;;
     --host|--name|--port)
@@ -20,7 +53,7 @@ while (($#)); do
         --port) port=$2 ;;
       esac
       shift ;;
-    *) die "用法：bash install.sh [--show-link | --verify] [--name 名称] [--host 地址] [--port 端口]" ;;
+    *) die "用法：bash install.sh [--show-link | --verify | --uninstall] [--name 名称] [--host 地址] [--port 端口]" ;;
   esac
   shift
 done
@@ -113,9 +146,7 @@ case $mode in
 esac
 [[ $EUID == 0 ]] || die "请使用 root 运行"
 [[ -d /run/systemd/system && -c /dev/net/tun ]] || die "需要 systemd 和 /dev/net/tun"
-bin=/usr/local/bin/tsubasa-tun
-exec 9>/run/tsubasa-install.lock
-flock -n 9 || die "已有安装正在运行"
+lock_service
 for path in "$bin" "$unit" /etc/tsubasa; do
   [[ ! -e $path && ! -L $path ]] || die "$path 已存在，保留原配置并退出"
 done
