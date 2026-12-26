@@ -6,7 +6,7 @@ set +x
 conf=/etc/tsubasa/tun.env
 unit=/etc/systemd/system/tsubasa.service
 meta=/etc/tsubasa/node
-mode=install
+mode='' version=''
 host='' name='' port=''
 bin=/usr/local/bin/tsubasa-tun
 lock_service() {
@@ -27,7 +27,7 @@ if [[ ${1:-} == --uninstall && $# == 1 ]]; then
   fi
   grep -Fxq "EnvironmentFile=$conf" "$unit" &&
     grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-9]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams$' "$unit" ||
-    die "服务配置与本脚本不匹配，已取消卸载"
+    die "服务配置与本脚本不匹配，已取消操作"
   [[ $(systemctl show -p FragmentPath --value tsubasa.service) == "$unit" ]] || die "服务来源异常"
   systemctl disable --now tsubasa.service
   state=$(systemctl show -p ActiveState --value tsubasa.service)
@@ -43,8 +43,13 @@ fi
 while (($#)); do
   case $1 in
     --uninstall) die "--uninstall 必须单独使用" ;;
-    install) ;;
-    --show-link|--verify) mode=$1 ;;
+    install|--show-link|--verify|--update)
+      [[ -z $mode ]] || die "请只选择一种操作"
+      mode=$1 ;;
+    --version)
+      [[ -z $version && ${2:-} =~ ^v?[0-9]+([.][0-9]+)+$ ]] || die "版本示例：--version 300.04"
+      version=${2#v}
+      shift ;;
     --host|--name|--port)
       [[ -n ${2:-} ]] || die "$1 缺少参数"
       case $1 in
@@ -53,10 +58,15 @@ while (($#)); do
         --port) port=$2 ;;
       esac
       shift ;;
-    *) die "用法：bash install.sh [--show-link | --verify | --uninstall] [--name 名称] [--host 地址] [--port 端口]" ;;
+    *) die "用法：bash install.sh [--show-link | --verify | --update | --uninstall] [--version 版本] [--name 名称] [--host 地址] [--port 端口]" ;;
   esac
   shift
 done
+mode=${mode:-install}
+if [[ $mode == --update || $mode == --verify ]]; then
+  [[ -z $host$name$port ]] || die "此操作只支持 --version"
+fi
+[[ $mode != --show-link || -z $version ]] || die "查看链接时不能指定版本"
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$1 <= 65535)); }
 ipv4() {
   local a b c d
@@ -123,17 +133,35 @@ if [[ $mode == --show-link ]]; then
 fi
 port=${port:-15300}
 name=${name:-Tsubasa}
-version=300.04
 case "$(uname -m)" in
-  x86_64) arch=amd64; sum=d6d3a817e24f5a1f6e6ccf08e04dc22295f512fec466c1eb5865aa8566327be4 ;;
-  aarch64|arm64) arch=arm64; sum=98233a4c1b4ea56b5404854577733ce1fd262a7a5e93eae5daa35ec4dea87dfd ;;
+  x86_64) arch=amd64 ;;
+  aarch64|arm64) arch=arm64 ;;
   *) die "仅支持 amd64 和 arm64" ;;
 esac
-pkg=tsubasa-$version-linux-$arch
+releases=https://github.com/AFK-in-RL/tsubasa/releases
+download() {
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 180 "$@"
+}
 fetch() {
-  curl -fLsS --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 180 \
-    "https://github.com/AFK-in-RL/tsubasa/releases/download/v$version/$pkg.tar.gz" -o "$tmp/server.tgz"
-  echo "$sum  $tmp/server.tgz" | sha256sum -c -
+  local url sum='' hash file
+  if [[ -z $version ]]; then
+    url=$(download -o /dev/null -w '%{url_effective}' "$releases/latest")
+    version=${url##*/v}
+    [[ $url == "$releases/tag/v$version" && $version =~ ^[0-9]+([.][0-9]+)+$ ]] || die "无法识别稳定版，请指定 --version"
+  fi
+  echo "目标版本：$version ($arch)"
+  pkg=tsubasa-$version-linux-$arch
+  url=$releases/download/v$version
+  download "$url/SHA256SUMS-$version" -o "$tmp/sums"
+  while read -r hash file || [[ -n $hash ]]; do
+    if [[ ${file#\*} == "$pkg.tar.gz" ]]; then
+      [[ -z $sum && $hash =~ ^[[:xdigit:]]{64}$ ]] || die "校验清单异常"
+      sum=$hash
+    fi
+  done < "$tmp/sums"
+  [[ -n $sum ]] || die "未找到对应的 SHA-256"
+  download "$url/$pkg.tar.gz" -o "$tmp/server.tgz"
+  echo "$sum  $tmp/server.tgz" | sha256sum -c - || die "SHA-256 校验失败"
   tar -xzf "$tmp/server.tgz" -C "$tmp" "$pkg/tsubasa-tun"
   test -s "$tmp/$pkg/tsubasa-tun"
 }
@@ -141,12 +169,52 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 case $mode in
   --verify) fetch; echo "下载和校验通过，未安装。"; exit 0 ;;
-  install) ;;
+  install|--update) ;;
   *) die "用法：bash install.sh [--verify]" ;;
 esac
 [[ $EUID == 0 ]] || die "请使用 root 运行"
 [[ -d /run/systemd/system && -c /dev/net/tun ]] || die "需要 systemd 和 /dev/net/tun"
 lock_service
+if [[ $mode == --update ]]; then
+  for path in "$bin" "$unit" "$conf"; do
+    [[ -f $path && ! -L $path ]] || die "缺少原安装或路径异常：$path"
+  done
+  grep -Fxq "EnvironmentFile=$conf" "$unit" &&
+    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-9]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams$' "$unit" ||
+    die "服务配置与本脚本不匹配，已取消操作"
+  [[ $(systemctl show -p FragmentPath --value tsubasa.service) == "$unit" ]] || die "服务来源异常"
+  [[ ! -L /etc/tsubasa ]] || die "配置路径异常"
+  systemctl is-active --quiet tsubasa.service || die "请先启动原服务"
+  port=$(sed -nE 's/^ExecStart=.* -listen :([0-9]+) .*/\1/p' "$unit")
+  valid_port "$port" || die "无法识别端口"
+  fetch
+  if cmp -s "$bin" "$tmp/$pkg/tsubasa-tun"; then
+    echo "已经是目标版本，无需重启。"
+    exit 0
+  fi
+  healthy() {
+    local pid
+    systemctl restart tsubasa.service || return 1
+    sleep 3
+    systemctl is-active --quiet tsubasa.service || return 1
+    pid=$(systemctl show -p MainPID --value tsubasa.service) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
+  }
+  stage=$(mktemp -d /usr/local/bin/.tsubasa.XXXXXXXX)
+  trap 'rm -rf -- "$tmp" "$stage"' EXIT
+  install -m 755 "$tmp/$pkg/tsubasa-tun" "$stage/new"
+  cp -p "$bin" "$stage/old"
+  mv -f "$stage/new" "$bin"
+  if ! healthy; then
+    trap 'rm -rf -- "$tmp"' EXIT
+    mv -f "$stage/old" "$bin" || die "请手动恢复 $stage/old"
+    rmdir "$stage"
+    healthy || die "已恢复旧程序，服务异常，请检查 journalctl -u tsubasa"
+    die "更新失败，已回滚并重启旧版本"
+  fi
+  echo "已更新至 $version，原端口和凭据保持不变。"
+  exit 0
+fi
 for path in "$bin" "$unit" /etc/tsubasa; do
   [[ ! -e $path && ! -L $path ]] || die "$path 已存在，保留原配置并退出"
 done
@@ -186,7 +254,7 @@ printf '%s\n%s\n' "$name" "$host" > "$meta"
 install -D -m 755 "$tmp/$pkg/tsubasa-tun" "$bin"
 cat > "$unit" <<UNIT
 [Unit]
-Description=Tsubasa 300.04
+Description=Tsubasa
 After=network-online.target
 Wants=network-online.target
 
