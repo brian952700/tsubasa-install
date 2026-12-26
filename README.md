@@ -1,14 +1,22 @@
-# Tsubasa 300.04 · 服务端一键安装
+# Tsubasa · 服务端安装与更新
 
 ## ① 一键安装
 
-使用 **root** 在新的 Debian / Ubuntu VPS 上执行。默认端口为 **UDP 15300**。
+使用 **root** 在新的 Debian / Ubuntu VPS 上安装上游最新稳定版。默认端口为 **UDP 15300**。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh)
 ```
 
-## ② 查看 Yamabiko 节点导入链接
+## ② 一键更新
+
+以 **root** 更新正在运行的服务。保留端口、密码、节点名称和地址设置，重启时会短暂断线。跨版本更新前请确认客户端兼容，尤其是从 300.04 升级时。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --update
+```
+
+## ③ 查看 Yamabiko 节点导入链接
 
 在已安装的 VPS 上执行。只读取配置，不重装、不重启、不修改密码。
 
@@ -21,7 +29,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 
 复制整条链接，在 **Yamabiko GUI → Settings** 的节点编辑区粘贴并保存。按界面提示重启核心，保留本机的 `socks-listen` 和 `control` 设置。
 
-## ③ 一键卸载
+## ④ 一键卸载
 
 > [!WARNING]
 > 请在目标 VPS 上以 **root** 单独执行。**无需二次确认**，会立即断开连接并删除节点密码。如需保留配置，请改用下方「服务管理」中的停止命令。
@@ -34,6 +42,22 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 
 ---
 
+## 指定版本与回退
+
+新安装时指定版本（示例为 300.04）
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --version 300.04
+```
+
+将运行中的服务切换回指定版本
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --update --version 300.04
+```
+
+默认跟随 [上游 Latest](https://github.com/AFK-in-RL/tsubasa/releases/latest)，仅在执行命令时检查。指定版本需提供对应架构的安装包和校验清单。更新时若程序内容相同则跳过重启。新程序重启失败或未通过本机 UDP 监听检查时，脚本会尝试恢复旧程序并重启。客户端握手失败需要手动回退。建议保留独立的 SSH 连接。
+
 ## 安装前检查
 
 | 项目 | 要求 |
@@ -43,7 +67,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 | 网络 | 所选 UDP 端口未占用，`10.9.0.0/24` 与现有路由无冲突 |
 | 防火墙 | 在云安全组和主机防火墙放行所选 UDP 端口，尽量限定客户端来源。脚本不会修改入站防火墙 |
 
-脚本从 [Tsubasa 300.04 官方发布页](https://github.com/AFK-in-RL/tsubasa/releases/tag/v300.04) 下载并校验固定 SHA-256，只安装 `tsubasa-tun`。检测到同名服务、程序或配置时会退出，保留现有安装。商业使用前请确认上游授权。
+脚本使用上游同一版本的 SHA256SUMS 清单校验安装包，缺少校验值或校验失败即退出，只安装 `tsubasa-tun`。检测到同名服务、程序或配置时会退出，保留现有安装。商业使用前请确认上游授权。
 
 服务以单客户端网关模式运行，启用 TUN、转发、NAT、FEC、混淆和 TCP streams，并随系统启动。只想验证下载包时，可在安装命令末尾加上 `--verify`。
 
@@ -73,7 +97,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 
 ## 客户端配置与验证
 
-[下载 Yamabiko](https://github.com/AFK-in-RL/yamabiko/releases/tag/v300.04) · 导入链接包含 UDP 和 TLS 混淆设置，FEC 与 streams 由客户端全局配置控制。
+[下载 Yamabiko](https://github.com/AFK-in-RL/yamabiko/releases) · 导入链接包含 UDP 和 TLS 混淆设置，FEC 与 streams 由客户端全局配置控制。
 
 <details>
 <summary>手动配置 yamabiko.toml（已导入链接可跳过）</summary>
