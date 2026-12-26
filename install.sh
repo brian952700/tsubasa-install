@@ -287,7 +287,7 @@ menu() {
   tmpdir=$(mktemp -d /etc/tsubasa/.menu.XXXXXXXX)
   trap 'rm -rf -- "$tmpdir"' EXIT
   local again=0 n selected verb
-  local -a verbs=('' 添加 查看 停用 启用 重置密码 删除)
+  local -a verbs=('' 添加 列表 查看 '停用 / 启用' 重置密码 删除)
   while :; do
     if ((again)); then read -rp "  按回车返回菜单…" ans || exit 0; fi
     again=1
@@ -300,42 +300,41 @@ menu() {
     printf '  用户数量    %d / 64\n' "${#users[@]}"
     section '用户管理'
     item 1 添加用户
-    item 2 查看节点链接
-    item 3 停用用户
-    item 4 启用用户
-    item 5 重置密码 "$yellow"
+    item 2 查看用户列表
+    item 3 查看节点链接
+    item 4 '停用 / 启用用户'
+    item 5 重置用户密码 "$yellow"
     item 6 删除用户 "$red"
-    item 11 查看用户列表
     section '服务管理'
-    item 7 查看服务状态
-    item 12 启动服务
-    item 13 停止服务 "$yellow"
-    item 8 重启服务
-    item 14 查看最近50条日志
+    item 7 启动服务
+    item 8 停止服务 "$yellow"
+    item 9 重启服务
+    item 10 查看服务状态
+    item 11 查看运行日志
     section '系统管理'
-    item 9 更新核心
-    item 15 仅更新管理脚本
-    item 10 卸载服务及所有账号 "$red"
-    item 0 退出 "$dim"
+    item 12 更新协议核心
+    item 13 更新管理脚本
+    item 14 '卸载 Tsubasa' "$red"
+    item 0 退出管理 "$dim"
     printf '\n'
-    read -rp '  请选择 [0-15]：' action || exit 0
+    read -rp '  请选择 [0-14]：' action || exit 0
     case $action in
       0) exit 0 ;;
-      11) list_users; continue ;;
-      7) systemctl --no-pager --full status tsubasa.service || :; continue ;;
-      14) journalctl -u tsubasa.service -n 50 --no-pager || warn "读取日志失败"; continue ;;
-      12)
+      2) list_users; continue ;;
+      10) systemctl --no-pager --full status tsubasa.service || :; continue ;;
+      11) journalctl -u tsubasa.service -n 50 --no-pager || warn "读取日志失败"; continue ;;
+      7)
         if systemctl start tsubasa.service && systemctl is-active --quiet tsubasa.service; then ok "服务已运行"; else warn "启动失败，请查看日志"; fi
         continue ;;
-      13)
+      8)
         read -rp "  所有用户将断线，输入 yes 停止服务：" ans || exit 0
         if [[ $ans == yes ]]; then systemctl stop tsubasa.service && ok "已停止" || warn "停止失败"; fi
         continue ;;
-      8)
+      9)
         read -rp '  重启会中断连接，输入 yes 确认：' ans || exit 0
         if [[ $ans == yes ]]; then healthy && ok "服务已重启" || warn "重启检查失败，请查看日志"; fi
         continue ;;
-      15)
+      13)
         read -rp '  从仓库 main 下载并运行新版菜单，不重启核心。输入 yes 确认：' ans || exit 0
         [[ $ans == yes ]] || continue
         if ! curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh -o "$tmpdir/admin.sh" ||
@@ -345,8 +344,8 @@ menu() {
         exec 9>&-
         bash "$tmpdir/admin.sh" --update-menu
         exit 0 ;;
-      9|10)
-        if [[ $action == 9 ]]; then
+      12|14)
+        if [[ $action == 12 ]]; then
           op=--update
           prompt='  更新核心至最新稳定版，可能重启服务。输入 yes 确认：'
         else
@@ -354,15 +353,15 @@ menu() {
           prompt='  永久删除所有账号、密码、服务及菜单。输入 uninstall 确认：'
         fi
         read -rp "$prompt" ans || exit 0
-        [[ ( $action == 9 && $ans == yes ) || ( $action == 10 && $ans == uninstall ) ]] || continue
+        [[ ( $action == 12 && $ans == yes ) || ( $action == 14 && $ans == uninstall ) ]] || continue
         rm -rf -- "$tmpdir"
         trap - EXIT
         exec 9>&-
         ( tsubasa_main "$op" )
         exit 0 ;;
-      2) ;;
-      1|[3-6]) [[ $status == active ]] || { warn "请先选择 12 启动服务"; continue; } ;;
-      *) warn "请输入 0 到 15 的选项"; continue ;;
+      3) ;;
+      1|[4-6]) [[ $status == active ]] || { warn "请先选择 7 启动服务"; continue; } ;;
+      *) warn "请输入 0 到 14 的选项"; continue ;;
     esac
     verb=${verbs[action]}
     if [[ $action == 1 ]]; then
@@ -388,7 +387,7 @@ menu() {
       [[ -z $idx && ${#users[@]} -lt 64 ]] || { warn "重名或已满"; continue; }
     else
       [[ -n $idx ]] || { warn "用户不存在"; continue; }
-      if [[ $action == 2 ]]; then
+      if [[ $action == 3 ]]; then
         if ((disabled[idx])); then warn "用户已停用"; continue; fi
         show_link || warn "无法生成链接"
         continue
@@ -396,6 +395,9 @@ menu() {
       [[ $user != owner ]] || { warn "保留原账号，不能修改"; continue; }
     fi
     if (( ! multi )); then warn "首次添加将启用独立账号，原密码归 owner，TUN 地址为 10.9.0.2/24。"; fi
+    if [[ $action == 4 ]]; then
+      if ((disabled[idx])); then verb=启用; else verb=停用; fi
+    fi
     if [[ $action == 5 || $action == 6 ]]; then warn "旧链接将永久失效。"; fi
     read -rp "  确认$verb $user 并重启服务？输入 yes 继续：" ans || exit 0
     [[ $ans == yes ]] || { again=0; continue; }
@@ -408,8 +410,7 @@ menu() {
       keys+=("$keynew")
     else
       case $action in
-        3) disabled[idx]=1 ;;
-        4) disabled[idx]=0 ;;
+        4) disabled[idx]=$((1 - disabled[idx])) ;;
         5) keys[idx]=$(openssl rand -hex 32) ;;
         6) unset 'users[idx]' 'keys[idx]' 'ips[idx]' 'disabled[idx]' ;;
       esac
@@ -438,7 +439,7 @@ menu() {
     multi=1
     ok "$verb $user 成功"
     if [[ $action == 1 ]] || [[ $action == 5 && ${disabled[idx]:-0} == 0 ]]; then
-      show_link || warn "账号已保存，请稍后用选项 2 查看链接"
+      show_link || warn "账号已保存，请稍后用选项 3 查看链接"
     fi
   done
 }
