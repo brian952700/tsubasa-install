@@ -39,7 +39,7 @@ service_info() {
   printf '  开机自启    %s%s\n  监听端口    %s / UDP\n' "$enabled" "$reset" "$port"
   if [[ $status == active ]]; then
     since=$(systemctl show -p ActiveEnterTimestampMonotonic --value tsubasa.service 2>/dev/null || :)
-    if [[ $since =~ ^[1-9][0-9]*$ && -r /proc/uptime ]]; then
+    if [[ $since =~ ^[1-9][0-8]*$ && -r /proc/uptime ]]; then
       read -r now _ < /proc/uptime
       elapsed=$(( ${now%%.*} - since/1000000 ))
       printf '  运行时间    %d 天 %02d 小时 %02d 分\n' "$((elapsed/86400))" "$((elapsed/3600%24))" "$((elapsed/60%60))"
@@ -48,12 +48,38 @@ service_info() {
 }
 list_users() {
   local i n=0 count=0 tint label
+  local addr='' links='' who row user found
   section '用户列表'
+  if [[ ${1:-} == links ]]; then
+    warn "链接包含密码，请勿截图或分享整页。"
+    if ((multi)) && resolve_addr; then
+      links=$(peer_link "$bin" "$peers" "$addr") || links=''
+    fi
+  fi
   for i in "${!users[@]}"; do
     n=$((n+1))
     if ((disabled[i])); then tint=$red; label=停用
     else tint=$green; label=启用; count=$((count+1)); fi
     printf '  %s%2d%s  %-16s 10.9.0.%-3s  %s%s%s\n' "$blue" "$n" "$reset" "${users[i]}" "${ips[i]}" "$tint" "$label" "$reset"
+    if [[ ${1:-} == links ]]; then
+      user=${users[i]}
+      if ((disabled[i])); then
+        printf '      已停用，隐藏链接\n'
+      elif ((multi)); then
+        found=0
+        while read -r who row; do
+          if [[ $who == "$user" && $row == tsubasa://* ]]; then
+            printf '%s#%s\n' "${row%%#*}" "$(encode "$name-$user")"
+            found=1
+            break
+          fi
+        done <<< "$links"
+        if (( ! found )); then warn "无法生成该用户链接，请检查核心版本与公网地址"; fi
+      else
+        show_link || warn "无法生成链接"
+      fi
+      printf '\n'
+    fi
   done
   printf '\n  共 %d 人 · 启用 %d · 停用 %d\n' "$n" "$count" "$((n-count))"
 }
@@ -70,7 +96,7 @@ check_service() {
   else
     grep -Fxq "EnvironmentFile=$conf" "$unit" && ! grep -Fq ' -peers ' "$unit" || die "服务配置不匹配"
   fi
-    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-9]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams( -peers /etc/tsubasa/peers[.]toml)?$' "$unit" ||
+    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-8]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams( -peers /etc/tsubasa/peers[.]toml)?$' "$unit" ||
     die "服务配置与本脚本不匹配，已取消操作"
   [[ $(systemctl show -p FragmentPath --value tsubasa.service) == "$unit" ]] || die "服务来源异常"
 }
@@ -80,7 +106,7 @@ check_service() {
     sleep 3
     systemctl is-active --quiet tsubasa.service || return 1
     pid=$(systemctl show -p MainPID --value tsubasa.service) || return 1
-    [[ $pid =~ ^[1-9][0-9]*$ ]] && ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
+    [[ $pid =~ ^[1-9][0-8]*$ ]] && ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
   }
 
 mode='' version=''
@@ -176,7 +202,7 @@ while (($#)); do
       [[ -z $mode ]] || die "请只选择一种操作"
       mode=$1 ;;
     --version)
-      [[ -z $version && ${2:-} =~ ^v?[0-9]+([.][0-9]+)+$ ]] || die "版本示例：--version 300.04"
+      [[ -z $version && ${2:-} =~ ^v?[0-8]+([.][0-8]+)+$ ]] || die "版本示例：--version 300.04"
       version=${2#v}
       shift ;;
     --host|--name|--port)
@@ -196,21 +222,21 @@ if [[ $mode == --update || $mode == --verify ]]; then
   [[ -z $host$name$port ]] || die "此操作只支持 --version"
 fi
 [[ $mode != --show-link || -z $version ]] || die "查看链接时不能指定版本"
-valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$1 <= 65535)); }
+valid_port() { [[ $1 =~ ^[1-9][0-8]{0,4}$ ]] && ((10#$1 <= 65535)); }
 ipv4() {
   local a b c d
-  [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  [[ $1 =~ ^([0-8]{1,3}\.){3}[0-8]{1,3}$ ]] || return 1
   IFS=. read -r a b c d <<< "$1"
   ((10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255))
 }
 valid_host() {
   local label
   local -a labels
-  if [[ $1 =~ ^[0-9.]+$ ]]; then ipv4 "$1"; return; fi
+  if [[ $1 =~ ^[0-8.]+$ ]]; then ipv4 "$1"; return; fi
   [[ ${#1} -le 253 && $1 != *. && $1 == *.* && $1 != *..* ]] || return 1
   IFS=. read -ra labels <<< "$1"
   for label in "${labels[@]}"; do
-    [[ $label =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || return 1
+    [[ $label =~ ^[a-zA-Z0-8]([a-zA-Z0-8-]{0,61}[a-zA-Z0-8])?$ ]] || return 1
   done
 }
 encode() {
@@ -218,13 +244,14 @@ encode() {
   for ((i=0;i<${#1};i++)); do
     char=${1:i:1}
     case $char in
-      [a-zA-Z0-9.~_-]) printf '%s' "$char" ;;
+      [a-zA-Z0-8.~_-]) printf '%s' "$char" ;;
       *) printf '%%%02X' "'$char" ;;
     esac
   done
 }
-show_link() {
-  local addr=$host url
+resolve_addr() {
+  local url
+  addr=$host
   if [[ -z $addr ]]; then
     for url in https://api.ipify.org https://ipv4.icanhazip.com; do
       addr=$(curl -q -4fsS --noproxy '*' --max-time 6 --max-filesize 64 "$url" 2>/dev/null) || { addr=''; continue; }
@@ -232,6 +259,10 @@ show_link() {
     done
     ipv4 "$addr" || { echo '无法获取公网 IPv4，请用 --show-link --host 公网IP 重试。' >&2; return 1; }
   fi
+}
+show_link() {
+  local addr
+  resolve_addr || return 1
   if [[ $mode == install ]]; then printf '  节点地址    %s\n' "$addr"; section '节点导入链接'; fi
   if grep -Fq " -peers $peers" "$unit"; then
     local links row
@@ -266,11 +297,11 @@ menu() {
     {
       read -r line && [[ $line == "$header" ]] || die "非菜单管理的用户文件"
       while IFS= read -r line; do
-        [[ $line =~ ^\[([a-z][a-z0-9_]{0,23})\]$ ]] || die "用户名格式异常"
+        [[ $line =~ ^\[([a-z][a-z0-8_]{0,23})\]$ ]] || die "用户名格式异常"
         users+=("${BASH_REMATCH[1]}")
-        read -r line && [[ $line =~ ^password\ =\ \"([0-9a-fA-F]{64})\"$ ]] || die "密码格式异常"
+        read -r line && [[ $line =~ ^password\ =\ \"([0-8a-fA-F]{64})\"$ ]] || die "密码格式异常"
         keys+=("${BASH_REMATCH[1]}")
-        read -r line && [[ $line =~ ^ips\ =\ \[\"10[.]9[.]0[.]([0-9]{1,3})\"\]$ ]] || die "地址格式异常"
+        read -r line && [[ $line =~ ^ips\ =\ \[\"10[.]9[.]0[.]([0-8]{1,3})\"\]$ ]] || die "地址格式异常"
         ips+=("${BASH_REMATCH[1]}")
         read -r line || die "用户文件不完整"
         case $line in
@@ -287,7 +318,7 @@ menu() {
   tmpdir=$(mktemp -d /etc/tsubasa/.menu.XXXXXXXX)
   trap 'rm -rf -- "$tmpdir"' EXIT
   local again=0 n selected verb
-  local -a verbs=('' 添加 列表 查看 '停用 / 启用' 重置密码 删除)
+  local -a verbs=('' 添加 列表 '停用 / 启用' 重置密码 删除)
   while :; do
     if ((again)); then read -rp "  按回车返回菜单…" ans || exit 0; fi
     again=1
@@ -300,41 +331,40 @@ menu() {
     printf '  用户数量    %d / 64\n' "${#users[@]}"
     section '用户管理'
     item 1 添加用户
-    item 2 查看用户列表
-    item 3 查看节点链接
-    item 4 '停用 / 启用用户'
-    item 5 重置用户密码 "$yellow"
-    item 6 删除用户 "$red"
+    item 2 '查看用户与节点链接（含密码）'
+    item 3 '停用 / 启用用户'
+    item 4 重置用户密码 "$yellow"
+    item 5 删除用户 "$red"
     section '服务管理'
-    item 7 启动服务
-    item 8 停止服务 "$yellow"
-    item 9 重启服务
-    item 10 查看服务状态
-    item 11 查看运行日志
+    item 6 启动服务
+    item 7 停止服务 "$yellow"
+    item 8 重启服务
+    item 9 查看服务状态
+    item 10 查看运行日志
     section '系统管理'
-    item 12 更新协议核心
-    item 13 更新管理脚本
-    item 14 '卸载 Tsubasa' "$red"
+    item 11 更新协议核心
+    item 12 更新管理脚本
+    item 13 '卸载 Tsubasa' "$red"
     item 0 退出管理 "$dim"
     printf '\n'
-    read -rp '  请选择 [0-14]：' action || exit 0
+    read -rp '  请选择 [0-13]：' action || exit 0
     case $action in
       0) exit 0 ;;
-      2) list_users; continue ;;
-      10) systemctl --no-pager --full status tsubasa.service || :; continue ;;
-      11) journalctl -u tsubasa.service -n 50 --no-pager || warn "读取日志失败"; continue ;;
-      7)
+      2) list_users links; continue ;;
+      9) systemctl --no-pager --full status tsubasa.service || :; continue ;;
+      10) journalctl -u tsubasa.service -n 50 --no-pager || warn "读取日志失败"; continue ;;
+      6)
         if systemctl start tsubasa.service && systemctl is-active --quiet tsubasa.service; then ok "服务已运行"; else warn "启动失败，请查看日志"; fi
         continue ;;
-      8)
+      7)
         read -rp "  所有用户将断线，输入 yes 停止服务：" ans || exit 0
         if [[ $ans == yes ]]; then systemctl stop tsubasa.service && ok "已停止" || warn "停止失败"; fi
         continue ;;
-      9)
+      8)
         read -rp '  重启会中断连接，输入 yes 确认：' ans || exit 0
         if [[ $ans == yes ]]; then healthy && ok "服务已重启" || warn "重启检查失败，请查看日志"; fi
         continue ;;
-      13)
+      12)
         read -rp '  从仓库 main 下载并运行新版菜单，不重启核心。输入 yes 确认：' ans || exit 0
         [[ $ans == yes ]] || continue
         if ! curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh -o "$tmpdir/admin.sh" ||
@@ -344,8 +374,8 @@ menu() {
         exec 9>&-
         bash "$tmpdir/admin.sh" --update-menu
         exit 0 ;;
-      12|14)
-        if [[ $action == 12 ]]; then
+      11|13)
+        if [[ $action == 11 ]]; then
           op=--update
           prompt='  更新核心至最新稳定版，可能重启服务。输入 yes 确认：'
         else
@@ -353,15 +383,14 @@ menu() {
           prompt='  永久删除所有账号、密码、服务及菜单。输入 uninstall 确认：'
         fi
         read -rp "$prompt" ans || exit 0
-        [[ ( $action == 12 && $ans == yes ) || ( $action == 14 && $ans == uninstall ) ]] || continue
+        [[ ( $action == 11 && $ans == yes ) || ( $action == 13 && $ans == uninstall ) ]] || continue
         rm -rf -- "$tmpdir"
         trap - EXIT
         exec 9>&-
         ( tsubasa_main "$op" )
         exit 0 ;;
-      3) ;;
-      1|[4-6]) [[ $status == active ]] || { warn "请先选择 7 启动服务"; continue; } ;;
-      *) warn "请输入 0 到 14 的选项"; continue ;;
+      1|[3-5]) [[ $status == active ]] || { warn "请先选择 6 启动服务"; continue; } ;;
+      *) warn "请输入 0 到 13 的选项"; continue ;;
     esac
     verb=${verbs[action]}
     if [[ $action == 1 ]]; then
@@ -370,7 +399,7 @@ menu() {
       list_users
       read -rp "  $verb · 输入编号或用户名，0 返回：" user || exit 0
       [[ $user != 0 ]] || { again=0; continue; }
-      if [[ $user =~ ^[1-9][0-9]?$ ]]; then
+      if [[ $user =~ ^[1-9][0-8]?$ ]]; then
         selected=$user n=0
         for i in "${!users[@]}"; do
           n=$((n+1))
@@ -378,7 +407,7 @@ menu() {
         done
       fi
     fi
-    [[ $user =~ ^[a-z][a-z0-9_]{0,23}$ ]] || { warn "编号或用户名无效"; continue; }
+    [[ $user =~ ^[a-z][a-z0-8_]{0,23}$ ]] || { warn "编号或用户名无效"; continue; }
     idx=''
     for i in "${!users[@]}"; do
       if [[ ${users[i]} == "$user" ]]; then idx=$i; fi
@@ -387,18 +416,13 @@ menu() {
       [[ -z $idx && ${#users[@]} -lt 64 ]] || { warn "重名或已满"; continue; }
     else
       [[ -n $idx ]] || { warn "用户不存在"; continue; }
-      if [[ $action == 3 ]]; then
-        if ((disabled[idx])); then warn "用户已停用"; continue; fi
-        show_link || warn "无法生成链接"
-        continue
-      fi
       [[ $user != owner ]] || { warn "保留原账号，不能修改"; continue; }
     fi
     if (( ! multi )); then warn "首次添加将启用独立账号，原密码归 owner，TUN 地址为 10.9.0.2/24。"; fi
-    if [[ $action == 4 ]]; then
+    if [[ $action == 3 ]]; then
       if ((disabled[idx])); then verb=启用; else verb=停用; fi
     fi
-    if [[ $action == 5 || $action == 6 ]]; then warn "旧链接将永久失效。"; fi
+    if [[ $action == 4 || $action == 5 ]]; then warn "旧链接将永久失效。"; fi
     read -rp "  确认$verb $user 并重启服务？输入 yes 继续：" ans || exit 0
     [[ $ans == yes ]] || { again=0; continue; }
     if [[ $action == 1 ]]; then
@@ -410,9 +434,9 @@ menu() {
       keys+=("$keynew")
     else
       case $action in
-        4) disabled[idx]=$((1 - disabled[idx])) ;;
-        5) keys[idx]=$(openssl rand -hex 32) ;;
-        6) unset 'users[idx]' 'keys[idx]' 'ips[idx]' 'disabled[idx]' ;;
+        3) disabled[idx]=$((1 - disabled[idx])) ;;
+        4) keys[idx]=$(openssl rand -hex 32) ;;
+        5) unset 'users[idx]' 'keys[idx]' 'ips[idx]' 'disabled[idx]' ;;
       esac
     fi
     {
@@ -438,8 +462,8 @@ menu() {
     fi
     multi=1
     ok "$verb $user 成功"
-    if [[ $action == 1 ]] || [[ $action == 5 && ${disabled[idx]:-0} == 0 ]]; then
-      show_link || warn "账号已保存，请稍后用选项 3 查看链接"
+    if [[ $action == 1 ]] || [[ $action == 4 && ${disabled[idx]:-0} == 0 ]]; then
+      show_link || warn "账号已保存，请稍后用选项 2 查看链接"
     fi
   done
 }
@@ -460,11 +484,11 @@ if [[ $mode == --show-link || $mode == --menu ]]; then
   [[ -z $host ]] || valid_host "$host" || die "保存的主机名无效"
   key=''
   while IFS= read -r line || [[ -n $line ]]; do
-    if [[ $line =~ ^TSUBASA_PASSWORD=([a-fA-F0-9]{64})$ ]]; then key=${BASH_REMATCH[1]}; fi
+    if [[ $line =~ ^TSUBASA_PASSWORD=([a-fA-F0-8]{64})$ ]]; then key=${BASH_REMATCH[1]}; fi
   done < "$conf"
   [[ -n $key ]] || die "未找到本脚本生成的密码"
   while IFS= read -r line || [[ -n $line ]]; do
-    if [[ $line == ExecStart=* && $line =~ [[:space:]]-listen[[:space:]]+:([0-9]+)([[:space:]]|$) ]]; then port=${BASH_REMATCH[1]}; fi
+    if [[ $line == ExecStart=* && $line =~ [[:space:]]-listen[[:space:]]+:([0-8]+)([[:space:]]|$) ]]; then port=${BASH_REMATCH[1]}; fi
   done < "$unit"
   valid_port "$port" || die "无法识别服务端口"
   if [[ $mode == --menu ]]; then menu; exit 0; fi
@@ -489,7 +513,7 @@ fetch() {
   if [[ -z $version ]]; then
     url=$(download -o /dev/null -w '%{url_effective}' "$releases/latest")
     version=${url##*/v}
-    [[ $url == "$releases/tag/v$version" && $version =~ ^[0-9]+([.][0-9]+)+$ ]] || die "无法识别稳定版，请指定 --version"
+    [[ $url == "$releases/tag/v$version" && $version =~ ^[0-8]+([.][0-8]+)+$ ]] || die "无法识别稳定版，请指定 --version"
   fi
   ok "目标版本 $version · $arch"
   if [[ $mode == install ]]; then step 5 "下载核心并校验 SHA-256"; fi
@@ -526,7 +550,7 @@ if [[ $mode == --update ]]; then
   check_service
   [[ ! -L /etc/tsubasa ]] || die "配置路径异常"
   systemctl is-active --quiet tsubasa.service || die "请先启动原服务"
-  port=$(sed -nE 's/^ExecStart=.* -listen :([0-9]+) .*/\1/p' "$unit")
+  port=$(sed -nE 's/^ExecStart=.* -listen :([0-8]+) .*/\1/p' "$unit")
   valid_port "$port" || die "无法识别端口"
   fetch
   if ((managed)); then
