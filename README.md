@@ -30,6 +30,8 @@ ts
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --update-menu
 ```
 
+输入 `ts` 选择 **2** 即可查看双栈入口。旧版遇到含数字 `9` 的密码、端口、IP 或版本号时报错，请先用上方 `--update-menu` 命令更新，无需重置密码。
+
 ## ④ 查看 Yamabiko 节点导入链接
 
 在已安装的 VPS 上执行。多用户模式默认显示 owner 的链接，查看全部启用账号的链接请用菜单第 2 项。只读取配置，不重装、不重启、不修改密码。
@@ -87,7 +89,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --menu
 ```
 
-选 **1** 添加用户（如 `alice`），确认保存后会自动显示专属链接。选 **2** 直接列出用户、隧道 IP 和状态，每个启用账号下方显示专属链接，停用账号隐藏链接。**链接含完整密码，请勿分享整页或截图。**
+选 **1** 添加用户（如 `alice`），确认保存后会自动显示专属链接。选 **2** 直接列出用户、隧道 IP 和状态，每个启用账号下方按域名、IPv4 和 IPv6 分行显示可用的导入链接，停用账号隐藏链接。**链接含完整密码，请勿分享整页或截图。**
 
 选 **3** 后，菜单根据账号当前状态提示停用或启用，输入 `yes` 才会执行。编号随列表变化，请以当前显示为准。重置密码后旧链接失效。链接和日志含敏感信息，请勿公开。从其他终端更新或卸载前请先退出菜单。
 
@@ -132,9 +134,20 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --name '东京 01' --port 23456
 ```
 
+### IPv4 / IPv6 双栈入口
+
+- 菜单 **2** 分别查询 IPv4 和 IPv6。一种查询失败时保留另一种结果。原来保存的域名会单独列出，已保存的 IP 优先用于对应地址族。停用用户不显示链接。
+- 同一账号的两条链接使用相同密码、UDP 端口和隧道地址。导入时选一条连接，切换线路时再换另一条。IPv6 地址会自动加方括号，例如 `[2001:db8::9]:15300`。
+- 自动探测得到的是出口地址，不能证明入站可达。使用 IPv6 入口需要客户端网络可达、VPS 有公网 IPv6、服务监听 IPv6，且云安全组和主机防火墙允许对应的 IPv6 UDP 流量。NAT 或多出口环境请核对实际入口。
+- 这里的双栈指客户端连接 VPS 的地址。保留原有 IPv4 隧道和路由，不自动配置 IPv6 隧道或 IPv6 出口。
+
 ### 查看链接时指定公网地址
 
-如果服务器有多个出口、位于 NAT 后面或无法自动获取公网 IPv4，请把示例域名换成客户端能访问的 IPv4 或域名。
+手动指定入口会跳过自动查询。请把示例地址换成自己的公网 IPv6 或域名。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --show-link --host '2001:db8::9'
+```
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --show-link --host vpn.example.com --name '美国 01'
@@ -144,9 +157,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 | --- | --- |
 | `--name` | 节点名称，默认为 `Tsubasa`。含空格时请加引号 |
 | `--port` | 仅安装时使用。查看链接时自动读取服务端口 |
-| `--host` | 公网 IPv4 或域名，不含协议和端口 |
+| `--host` | 公网 IPv4、IPv6 或域名，不含协议和端口。IPv6 可带方括号 |
 
-安装时指定的名称和地址保存在 `/etc/tsubasa/node`。查看链接时指定的值仅对本次输出生效。未指定地址时会向 api.ipify.org 查询出口 IPv4，失败后尝试 ipv4.icanhazip.com。查询不会发送节点密码。
+安装时指定的名称和地址保存在 `/etc/tsubasa/node`。查看链接时指定的值仅对本次输出生效。安装和 `--show-link` 在没有指定或保存地址时查询双栈。菜单需要临时限定一个入口时可运行 `ts --menu --host vpn.example.com`。自动查询使用 ipify 和 icanhazip，仅提供出口 IP，不传送账号密码。
 
 ## 客户端配置与验证
 
