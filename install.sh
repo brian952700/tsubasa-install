@@ -2,7 +2,61 @@
 tsubasa_main() {
 set -Eeuo pipefail
 umask 077
-die() { echo "错误：$*" >&2; exit 1; }
+cyan='' green='' yellow='' red='' blue='' dim='' reset='' screen=''
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+  if [[ -z ${NO_COLOR+x} ]]; then
+    screen=$'\033[2J\033[H'
+    cyan=$'\033[1;36m' green=$'\033[1;32m' yellow=$'\033[1;33m'
+    red=$'\033[1;31m' blue=$'\033[1;34m' dim=$'\033[90m' reset=$'\033[0m'
+  fi
+fi
+die() { printf '\n%s  [错误] %s%s\n' "$red" "$*" "$reset" >&2; exit 1; }
+title() { printf '\n%s  TSUBASA   /   %s\n  ----------------------------------------%s\n' "$cyan" "$1" "$reset"; }
+section() { printf '\n%s  -- %s%s\n' "$cyan" "$1" "$reset"; }
+item() { printf '  %s%2s%s  %s%s%s\n' "$blue" "$1" "$reset" "${3:-}" "$2" "$reset"; }
+ok() { printf '%s  [完成] %s%s\n' "$green" "$*" "$reset"; }
+warn() { printf '%s  [提示] %s%s\n' "$yellow" "$*" "$reset"; }
+step() { printf '\n  %s[%s/6]%s  %s\n' "$blue" "$1" "$reset" "$2"; }
+quiet() {
+  if ! "$@" >"$tmp/setup.log" 2>&1; then
+    tail -n 20 "$tmp/setup.log" >&2
+    die "依赖安装失败，请检查上面的软件源或包管理器错误"
+  fi
+}
+service_info() {
+  local enabled since now elapsed
+  enabled=$(systemctl is-enabled tsubasa.service 2>/dev/null || :)
+  case $enabled in
+    enabled) enabled="${green}已开启" ;;
+    disabled) enabled="${yellow}未开启" ;;
+    *) enabled="${enabled:-未知}" ;;
+  esac
+  case $status in
+    active) printf '  服务状态    %s运行中%s\n' "$green" "$reset" ;;
+    inactive) printf '  服务状态    %s已停止%s\n' "$red" "$reset" ;;
+    *) printf '  服务状态    %s%s%s\n' "$red" "${status:-未知}" "$reset" ;;
+  esac
+  printf '  开机自启    %s%s\n  监听端口    %s / UDP\n' "$enabled" "$reset" "$port"
+  if [[ $status == active ]]; then
+    since=$(systemctl show -p ActiveEnterTimestampMonotonic --value tsubasa.service 2>/dev/null || :)
+    if [[ $since =~ ^[1-9][0-9]*$ && -r /proc/uptime ]]; then
+      read -r now _ < /proc/uptime
+      elapsed=$(( ${now%%.*} - since/1000000 ))
+      printf '  运行时间    %d 天 %02d 小时 %02d 分\n' "$((elapsed/86400))" "$((elapsed/3600%24))" "$((elapsed/60%60))"
+    fi
+  fi
+}
+list_users() {
+  local i n=0 count=0 tint label
+  section '用户列表'
+  for i in "${!users[@]}"; do
+    n=$((n+1))
+    if ((disabled[i])); then tint=$red; label=停用
+    else tint=$green; label=启用; count=$((count+1)); fi
+    printf '  %s%2d%s  %-16s 10.9.0.%-3s  %s%s%s\n' "$blue" "$n" "$reset" "${users[i]}" "${ips[i]}" "$tint" "$label" "$reset"
+  done
+  printf '\n  共 %d 人 · 启用 %d · 停用 %d\n' "$n" "$count" "$((n-count))"
+}
 set +x
 conf=/etc/tsubasa/tun.env
 unit=/etc/systemd/system/tsubasa.service
@@ -67,7 +121,7 @@ register_admin() {
     ln -s "$admin" "$shortcut" || echo "未能创建 ts"
   fi
   if owns_shortcut && [[ $(command -v ts || :) == "$shortcut" ]]; then
-    echo "输入 ts 打开 Tsubasa 管理菜单。"
+    ok "输入 ts 打开 Tsubasa 管理菜单。"
   else
     echo "ts 已占用或不在 PATH 中，请运行 $admin"
   fi
@@ -79,6 +133,15 @@ lock_service() {
   exec 9>/run/tsubasa-install.lock
   flock -n 9 || die "已有安装或卸载正在运行，或缺少 flock"
 }
+if [[ ${1:-} == --update-menu && $# == 1 ]]; then
+  [[ $EUID == 0 && -f $bin && -f $unit ]] || die "请在已安装的服务器用 root 执行"
+  lock_service
+  check_service
+  if [[ -e $admin || -L $admin ]] && ! owns_admin; then die "已有同名文件，保留原文件"; fi
+  register_admin || die "菜单更新失败"
+  ok "管理脚本已更新，未重启核心。请重新打开菜单。"
+  exit 0
+fi
 if [[ ${1:-} == --uninstall && $# == 1 ]]; then
   [[ $EUID == 0 ]] || die "请使用 root 运行"
   lock_service
@@ -103,7 +166,7 @@ if [[ ${1:-} == --uninstall && $# == 1 ]]; then
     rmdir /etc/tsubasa 2>/dev/null || echo "已保留非空或无法移除的配置目录"
   fi
   systemctl daemon-reload
-  echo "Tsubasa 已卸载。请自行检查防火墙和云安全组。"
+  ok "Tsubasa 已卸载。请自行检查防火墙和云安全组。"
   exit 0
 fi
 while (($#)); do
@@ -169,6 +232,7 @@ show_link() {
     done
     ipv4 "$addr" || { echo '无法获取公网 IPv4，请用 --show-link --host 公网IP 重试。' >&2; return 1; }
   fi
+  if [[ $mode == install ]]; then printf '  节点地址    %s\n' "$addr"; section '节点导入链接'; fi
   if grep -Fq " -peers $peers" "$unit"; then
     local links row
     links=$(peer_link "$bin" "$peers" "$addr") || return 1
@@ -222,34 +286,72 @@ menu() {
   fi
   tmpdir=$(mktemp -d /etc/tsubasa/.menu.XXXXXXXX)
   trap 'rm -rf -- "$tmpdir"' EXIT
+  local again=0 n selected verb
+  local -a verbs=('' 添加 查看 停用 启用 重置密码 删除)
   while :; do
+    if ((again)); then read -rp "  按回车返回菜单…" ans || exit 0; fi
+    again=1
+    printf '%s' "$screen"
     status=$(systemctl is-active tsubasa.service 2>/dev/null || :)
     current=$("$bin" -version 2>/dev/null | head -n 1 || :)
-    echo "========== Tsubasa 管理面板 =========="
-    echo "版本：${current:-未知}  服务：${status:-未知}"
-    echo "Tsubasa 用户管理  UDP $port  共 ${#users[@]}/64"
-    for i in "${!users[@]}"; do
-      state=启用
-      if ((disabled[i])); then state=停用; fi
-      printf '%-24s 10.9.0.%-3s %s\n' "${users[i]}" "${ips[i]}" "$state"
-    done
-    echo "1 添加  2 查看链接  3 停用  4 启用  5 重置密码  6 删除"
-    echo "7 服务状态  8 启动或重启  9 更新核心  10 卸载  0 退出"
-    read -rp '选择：' action || exit 0
+    title '服务端管理'
+    printf '  核心版本    %s%s%s\n' "$blue" "${current:-未知}" "$reset"
+    service_info
+    printf '  用户数量    %d / 64\n' "${#users[@]}"
+    section '用户管理'
+    item 1 添加用户
+    item 2 查看节点链接
+    item 3 停用用户
+    item 4 启用用户
+    item 5 重置密码 "$yellow"
+    item 6 删除用户 "$red"
+    item 11 查看用户列表
+    section '服务管理'
+    item 7 查看服务状态
+    item 12 启动服务
+    item 13 停止服务 "$yellow"
+    item 8 重启服务
+    item 14 查看最近50条日志
+    section '系统管理'
+    item 9 更新核心
+    item 15 仅更新管理脚本
+    item 10 卸载服务及所有账号 "$red"
+    item 0 退出 "$dim"
+    printf '\n'
+    read -rp '  请选择 [0-15]：' action || exit 0
     case $action in
       0) exit 0 ;;
+      11) list_users; continue ;;
       7) systemctl --no-pager --full status tsubasa.service || :; continue ;;
-      8)
-        read -rp '启动或重启服务会中断连接，输入 yes 确认：' ans || exit 0
-        if [[ $ans == yes ]]; then healthy || echo "请用 7 检查服务状态"; fi
+      14) journalctl -u tsubasa.service -n 50 --no-pager || warn "读取日志失败"; continue ;;
+      12)
+        if systemctl start tsubasa.service && systemctl is-active --quiet tsubasa.service; then ok "服务已运行"; else warn "启动失败，请查看日志"; fi
         continue ;;
+      13)
+        read -rp "  所有用户将断线，输入 yes 停止服务：" ans || exit 0
+        if [[ $ans == yes ]]; then systemctl stop tsubasa.service && ok "已停止" || warn "停止失败"; fi
+        continue ;;
+      8)
+        read -rp '  重启会中断连接，输入 yes 确认：' ans || exit 0
+        if [[ $ans == yes ]]; then healthy && ok "服务已重启" || warn "重启检查失败，请查看日志"; fi
+        continue ;;
+      15)
+        read -rp '  从仓库 main 下载并运行新版菜单，不重启核心。输入 yes 确认：' ans || exit 0
+        [[ $ans == yes ]] || continue
+        if ! curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh -o "$tmpdir/admin.sh" ||
+           ! grep -Fq 'if [[ ${1:-} == --update-menu' "$tmpdir/admin.sh" || ! bash -n "$tmpdir/admin.sh"; then
+          warn "脚本下载或语法检查失败，保留现有菜单"; continue
+        fi
+        exec 9>&-
+        bash "$tmpdir/admin.sh" --update-menu
+        exit 0 ;;
       9|10)
         if [[ $action == 9 ]]; then
           op=--update
-          prompt='联网更新核心至最新稳定版，可能重启服务。输入 yes 确认：'
+          prompt='  更新核心至最新稳定版，可能重启服务。输入 yes 确认：'
         else
           op=--uninstall
-          prompt='永久删除所有账号、密码、服务及本地菜单。输入 uninstall 确认：'
+          prompt='  永久删除所有账号、密码、服务及菜单。输入 uninstall 确认：'
         fi
         read -rp "$prompt" ans || exit 0
         [[ ( $action == 9 && $ans == yes ) || ( $action == 10 && $ans == uninstall ) ]] || continue
@@ -259,17 +361,45 @@ menu() {
         ( tsubasa_main "$op" )
         exit 0 ;;
       2) ;;
-      1|[3-6]) [[ $status == active ]] || { echo "请先选择 8 启动服务"; continue; } ;;
-      *) continue ;;
+      1|[3-6]) [[ $status == active ]] || { warn "请先选择 12 启动服务"; continue; } ;;
+      *) warn "请输入 0 到 15 的选项"; continue ;;
     esac
-    read -rp '用户名（小写字母开头，可含数字和下划线，最多24位）：' user || exit 0
-    [[ $user =~ ^[a-z][a-z0-9_]{0,23}$ ]] || continue
+    verb=${verbs[action]}
+    if [[ $action == 1 ]]; then
+      read -rp '  新用户名（小写字母开头，可含数字和下划线，最多24位）：' user || exit 0
+    else
+      list_users
+      read -rp "  $verb · 输入编号或用户名，0 返回：" user || exit 0
+      [[ $user != 0 ]] || { again=0; continue; }
+      if [[ $user =~ ^[1-9][0-9]?$ ]]; then
+        selected=$user n=0
+        for i in "${!users[@]}"; do
+          n=$((n+1))
+          if [[ $selected == "$n" ]]; then user=${users[i]}; break; fi
+        done
+      fi
+    fi
+    [[ $user =~ ^[a-z][a-z0-9_]{0,23}$ ]] || { warn "编号或用户名无效"; continue; }
     idx=''
     for i in "${!users[@]}"; do
       if [[ ${users[i]} == "$user" ]]; then idx=$i; fi
     done
     if [[ $action == 1 ]]; then
-      [[ -z $idx && ${#users[@]} -lt 64 ]] || { echo "重名或已满"; continue; }
+      [[ -z $idx && ${#users[@]} -lt 64 ]] || { warn "重名或已满"; continue; }
+    else
+      [[ -n $idx ]] || { warn "用户不存在"; continue; }
+      if [[ $action == 2 ]]; then
+        if ((disabled[idx])); then warn "用户已停用"; continue; fi
+        show_link || warn "无法生成链接"
+        continue
+      fi
+      [[ $user != owner ]] || { warn "保留原账号，不能修改"; continue; }
+    fi
+    if (( ! multi )); then warn "首次添加将启用独立账号，原密码归 owner，TUN 地址为 10.9.0.2/24。"; fi
+    if [[ $action == 5 || $action == 6 ]]; then warn "旧链接将永久失效。"; fi
+    read -rp "  确认$verb $user 并重启服务？输入 yes 继续：" ans || exit 0
+    [[ $ans == yes ]] || { again=0; continue; }
+    if [[ $action == 1 ]]; then
       for ((ip=3;ip<=65;ip++)); do
         [[ " ${ips[*]} " == *" $ip "* ]] || break
       done
@@ -277,13 +407,6 @@ menu() {
       keynew=$(openssl rand -hex 32)
       keys+=("$keynew")
     else
-      [[ -n $idx ]] || { echo "用户不存在"; continue; }
-      if [[ $action == 2 ]]; then
-        if ((disabled[idx])); then echo "用户已停用"; continue; fi
-        show_link || echo "无法生成链接"
-        continue
-      fi
-      [[ $user != owner ]] || { echo "保留原账号，不能修改"; continue; }
       case $action in
         3) disabled[idx]=1 ;;
         4) disabled[idx]=0 ;;
@@ -299,9 +422,6 @@ menu() {
       done
     } > "$tmpdir/new"
     peer_link "$bin" "$tmpdir/new" 127.0.0.1 >/dev/null || die "核心不支持该用户配置，请先 --update"
-    if (( ! multi )); then echo "首次添加将切换为独立账号，原密码归 owner，TUN 地址为 10.9.0.2/24。"; fi
-    read -rp "应用操作 $action 到 $user 并重启服务？输入 yes 确认，其他输入退出：" ans || exit 0
-    [[ $ans == yes ]] || exit 0
     cp -p "$unit" "$tmpdir/unit"
     if ((multi)); then cp -p "$peers" "$tmpdir/old"; fi
     mv "$tmpdir/new" "$peers"
@@ -316,7 +436,10 @@ menu() {
       die "服务启动失败，已恢复原配置"
     fi
     multi=1
-    echo "已保存。选择 2 查看链接。"
+    ok "$verb $user 成功"
+    if [[ $action == 1 ]] || [[ $action == 5 && ${disabled[idx]:-0} == 0 ]]; then
+      show_link || warn "账号已保存，请稍后用选项 2 查看链接"
+    fi
   done
 }
 if [[ $mode == --show-link || $mode == --menu ]]; then
@@ -348,6 +471,7 @@ if [[ $mode == --show-link || $mode == --menu ]]; then
   show_link || exit 1
   exit 0
 fi
+if [[ $mode == install ]]; then title "服务端安装"; step 1 "检查系统环境"; fi
 port=${port:-15300}
 name=${name:-Tsubasa}
 case "$(uname -m)" in
@@ -366,7 +490,8 @@ fetch() {
     version=${url##*/v}
     [[ $url == "$releases/tag/v$version" && $version =~ ^[0-9]+([.][0-9]+)+$ ]] || die "无法识别稳定版，请指定 --version"
   fi
-  echo "目标版本：$version ($arch)"
+  ok "目标版本 $version · $arch"
+  if [[ $mode == install ]]; then step 5 "下载核心并校验 SHA-256"; fi
   pkg=tsubasa-$version-linux-$arch
   url=$releases/download/v$version
   download "$url/SHA256SUMS-$version" -o "$tmp/sums"
@@ -378,9 +503,10 @@ fetch() {
   done < "$tmp/sums"
   [[ -n $sum ]] || die "未找到对应的 SHA-256"
   download "$url/$pkg.tar.gz" -o "$tmp/server.tgz"
-  echo "$sum  $tmp/server.tgz" | sha256sum -c - || die "SHA-256 校验失败"
+  echo "$sum  $tmp/server.tgz" | sha256sum -c - >/dev/null || die "SHA-256 校验失败"
   tar -xzf "$tmp/server.tgz" -C "$tmp" "$pkg/tsubasa-tun"
-  test -s "$tmp/$pkg/tsubasa-tun"
+  test -s "$tmp/$pkg/tsubasa-tun" || die "安装包缺少核心文件"
+  ok "安装包校验通过"
 }
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -423,32 +549,39 @@ if [[ $mode == --update ]]; then
     die "更新失败，已回滚并重启旧版本"
   fi
   setup_admin
-  echo "已更新至 $version，原端口和凭据保持不变。"
+  ok "已更新至 $version，原端口和凭据保持不变。"
   exit 0
 fi
 for path in "$bin" "$unit" /etc/tsubasa; do
   [[ ! -e $path && ! -L $path ]] || die "$path 已存在，保留原配置并退出"
 done
 if systemctl cat tsubasa.service &>/dev/null; then die "已有同名服务"; fi
+ok "系统环境正常"
+step 2 "准备必要依赖"
 if command -v apt-get >/dev/null; then
   missing=()
   for p in curl ca-certificates iproute2 iptables openssl; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qx 'install ok installed' || missing+=("$p")
   done
   if (( ${#missing[@]} )); then
-    apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+    quiet apt-get update
+    quiet env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
   fi
 fi
 for c in curl openssl ip ss iptables sha256sum tar systemctl; do
   command -v "$c" >/dev/null || die "缺少 $c"
 done
+ok "依赖就绪"
+step 3 "检查端口与路由"
 busy=$(ss -Hlun "sport = :$port")
 [[ -z $busy ]] || die "UDP $port 已占用"
 routes=$(ip -4 route show match 10.9.0.0/24)
 [[ -z $(grep -v '^default ' <<< "$routes") ]] || die "10.9.0.0/24 与已有路由冲突"
 [[ -z $(ip -4 route show root 10.9.0.0/24) ]] || die "隧道网段已占用"
+ok "UDP $port 可用，隧道网段无冲突"
+step 4 "解析发行版本"
 fetch
+step 6 "安装并验证服务"
 key=$(openssl rand -hex 32)
 rollback() {
   trap - ERR
@@ -480,14 +613,18 @@ WantedBy=multi-user.target
 UNIT
 chmod 644 "$unit"
 systemctl daemon-reload
-systemctl enable --now tsubasa.service
+systemctl enable --now tsubasa.service --quiet
 sleep 3
 systemctl is-active --quiet tsubasa.service
 pid=$(systemctl show -p MainPID --value tsubasa.service)
 ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
 trap - ERR
+status=active
+title '安装完成'
+ok "Tsubasa $version 已启动"
+service_info
 setup_admin
-echo "Tsubasa $version 已启动，监听 UDP $port。请核对防火墙和云安全组。"
-show_link || echo "服务已安装，稍后可用 --show-link 查看链接。"
+show_link || warn "服务已安装，稍后可用 --show-link 查看链接"
+warn "请保管好链接，并检查防火墙和云安全组是否允许 UDP $port。"
 }
 tsubasa_main "$@"
