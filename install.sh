@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+tsubasa_main() {
 set -Eeuo pipefail
 umask 077
 die() { echo "错误：$*" >&2; exit 1; }
@@ -31,6 +32,49 @@ check_service() {
 mode='' version=''
 host='' name='' port=''
 bin=/usr/local/bin/tsubasa-tun
+admin=/usr/local/bin/tsubasa-admin
+shortcut=/usr/local/bin/ts
+marker='# managed by brian952700/tsubasa-install v1'
+owns_admin() {
+  [[ -f $admin && ! -L $admin ]] && [[ $(sed -n '2p' "$admin") == "$marker" ]]
+}
+owns_shortcut() {
+  [[ -L $shortcut && $(readlink "$shortcut") == "$admin" ]]
+}
+remove_admin() {
+  if owns_admin; then
+    if owns_shortcut; then rm -f -- "$shortcut"; fi
+    rm -f -- "$admin"
+  fi
+}
+register_admin() {
+  local file
+  if [[ -e $admin || -L $admin ]] && ! owns_admin; then
+    echo "保留已有 $admin，请使用远程 --menu。"
+    return 0
+  fi
+  file=$(mktemp "$admin.XXXXXXXX") || return 1
+  # 输入可能是一次性管道。保存已解析的函数，避免重新下载或读取已耗尽的 $0。
+  if ! {
+    printf '%s\n' '#!/bin/bash' "$marker" &&
+    declare -f tsubasa_main &&
+    printf '%s\n' 'if (( $# == 0 )); then set -- --menu; fi' 'tsubasa_main "$@"'
+  } > "$file" || ! bash -n "$file" || ! chmod 755 "$file" || ! mv -fT "$file" "$admin"; then
+    rm -f -- "$file"
+    return 1
+  fi
+  if ! owns_shortcut && ! command -v ts >/dev/null 2>&1 && [[ ! -e $shortcut && ! -L $shortcut ]]; then
+    ln -s "$admin" "$shortcut" || echo "未能创建 ts"
+  fi
+  if owns_shortcut && [[ $(command -v ts || :) == "$shortcut" ]]; then
+    echo "输入 ts 打开 Tsubasa 管理菜单。"
+  else
+    echo "ts 已占用或不在 PATH 中，请运行 $admin"
+  fi
+}
+setup_admin() {
+  register_admin || echo "本地菜单安装失败，仍可使用远程 --menu。"
+}
 lock_service() {
   exec 9>/run/tsubasa-install.lock
   flock -n 9 || die "已有安装或卸载正在运行，或缺少 flock"
@@ -44,6 +88,7 @@ if [[ ${1:-} == --uninstall && $# == 1 ]]; then
   done
   if [[ ! -f $unit ]]; then
     [[ ! -e $bin && ! -e $conf && ! -e $meta ]] || die "缺少服务文件，保留剩余文件供手动检查"
+    remove_admin
     echo "未发现本脚本安装的 Tsubasa，无需卸载。"
     exit 0
   fi
@@ -53,6 +98,7 @@ if [[ ${1:-} == --uninstall && $# == 1 ]]; then
   [[ $state == inactive || $state == failed ]] || die "服务尚未停止，已保留文件"
   if ((managed)); then rm -f -- "$peers"; fi
   rm -f -- "$bin" "$conf" "$meta" "$unit"
+  remove_admin
   if [[ -d /etc/tsubasa ]]; then
     rmdir /etc/tsubasa 2>/dev/null || echo "已保留非空或无法移除的配置目录"
   fi
@@ -148,7 +194,7 @@ menu() {
   local -a users=(owner) keys=("$key") ips=(2) disabled=(0)
   local header='# tsubasa-install peers v1'
   [[ -t 0 ]] || die "请在交互式终端运行菜单"
-  systemctl is-active --quiet tsubasa.service || die "请先启动服务"
+  local status op prompt current
   if grep -Fq " -peers $peers" "$unit"; then
     multi=1
     [[ -f $peers && ! -L $peers ]] || die "用户文件异常"
@@ -177,15 +223,45 @@ menu() {
   tmpdir=$(mktemp -d /etc/tsubasa/.menu.XXXXXXXX)
   trap 'rm -rf -- "$tmpdir"' EXIT
   while :; do
+    status=$(systemctl is-active tsubasa.service 2>/dev/null || :)
+    current=$("$bin" -version 2>/dev/null | head -n 1 || :)
+    echo "========== Tsubasa 管理面板 =========="
+    echo "版本：${current:-未知}  服务：${status:-未知}"
     echo "Tsubasa 用户管理  UDP $port  共 ${#users[@]}/64"
     for i in "${!users[@]}"; do
       state=启用
       if ((disabled[i])); then state=停用; fi
       printf '%-24s 10.9.0.%-3s %s\n' "${users[i]}" "${ips[i]}" "$state"
     done
-    echo "1 添加  2 查看链接  3 停用  4 启用  5 重置密码  6 删除  0 退出"
+    echo "1 添加  2 查看链接  3 停用  4 启用  5 重置密码  6 删除"
+    echo "7 服务状态  8 启动或重启  9 更新核心  10 卸载  0 退出"
     read -rp '选择：' action || exit 0
-    case $action in 0) exit 0 ;; [1-6]) ;; *) continue ;; esac
+    case $action in
+      0) exit 0 ;;
+      7) systemctl --no-pager --full status tsubasa.service || :; continue ;;
+      8)
+        read -rp '启动或重启服务会中断连接，输入 yes 确认：' ans || exit 0
+        if [[ $ans == yes ]]; then healthy || echo "请用 7 检查服务状态"; fi
+        continue ;;
+      9|10)
+        if [[ $action == 9 ]]; then
+          op=--update
+          prompt='联网更新核心至最新稳定版，可能重启服务。输入 yes 确认：'
+        else
+          op=--uninstall
+          prompt='永久删除所有账号、密码、服务及本地菜单。输入 uninstall 确认：'
+        fi
+        read -rp "$prompt" ans || exit 0
+        [[ ( $action == 9 && $ans == yes ) || ( $action == 10 && $ans == uninstall ) ]] || continue
+        rm -rf -- "$tmpdir"
+        trap - EXIT
+        exec 9>&-
+        ( tsubasa_main "$op" )
+        exit 0 ;;
+      2) ;;
+      1|[3-6]) [[ $status == active ]] || { echo "请先选择 8 启动服务"; continue; } ;;
+      *) continue ;;
+    esac
     read -rp '用户名（小写字母开头，可含数字和下划线，最多24位）：' user || exit 0
     [[ $user =~ ^[a-z][a-z0-9_]{0,23}$ ]] || continue
     idx=''
@@ -330,6 +406,7 @@ if [[ $mode == --update ]]; then
     peer_link "$tmp/$pkg/tsubasa-tun" "$peers" 127.0.0.1 >/dev/null || die "目标版本无法读取用户配置，取消更新"
   fi
   if cmp -s "$bin" "$tmp/$pkg/tsubasa-tun"; then
+    setup_admin
     echo "已经是目标版本，无需重启。"
     exit 0
   fi
@@ -345,6 +422,7 @@ if [[ $mode == --update ]]; then
     healthy || die "已恢复旧程序，服务异常，请检查 journalctl -u tsubasa"
     die "更新失败，已回滚并重启旧版本"
   fi
+  setup_admin
   echo "已更新至 $version，原端口和凭据保持不变。"
   exit 0
 fi
@@ -408,5 +486,8 @@ systemctl is-active --quiet tsubasa.service
 pid=$(systemctl show -p MainPID --value tsubasa.service)
 ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
 trap - ERR
+setup_admin
 echo "Tsubasa $version 已启动，监听 UDP $port。请核对防火墙和云安全组。"
 show_link || echo "服务已安装，稍后可用 --show-link 查看链接。"
+}
+tsubasa_main "$@"
