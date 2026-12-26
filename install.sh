@@ -39,7 +39,7 @@ service_info() {
   printf '  开机自启    %s%s\n  监听端口    %s / UDP\n' "$enabled" "$reset" "$port"
   if [[ $status == active ]]; then
     since=$(systemctl show -p ActiveEnterTimestampMonotonic --value tsubasa.service 2>/dev/null || :)
-    if [[ $since =~ ^[1-9][0-8]*$ && -r /proc/uptime ]]; then
+    if [[ $since =~ ^[1-9][0-9]*$ && -r /proc/uptime ]]; then
       read -r now _ < /proc/uptime
       elapsed=$(( ${now%%.*} - since/1000000 ))
       printf '  运行时间    %d 天 %02d 小时 %02d 分\n' "$((elapsed/86400))" "$((elapsed/3600%24))" "$((elapsed/60%60))"
@@ -48,13 +48,12 @@ service_info() {
 }
 list_users() {
   local i n=0 count=0 tint label
-  local addr='' links='' who row user found
+  local -a endpoints families batches
+  local has_peers=$multi user
   section '用户列表'
   if [[ ${1:-} == links ]]; then
     warn "链接包含密码，请勿截图或分享整页。"
-    if ((multi)) && resolve_addr; then
-      links=$(peer_link "$bin" "$peers" "$addr") || links=''
-    fi
+    prepare_links || :
   fi
   for i in "${!users[@]}"; do
     n=$((n+1))
@@ -65,18 +64,8 @@ list_users() {
       user=${users[i]}
       if ((disabled[i])); then
         printf '      已停用，隐藏链接\n'
-      elif ((multi)); then
-        found=0
-        while read -r who row; do
-          if [[ $who == "$user" && $row == tsubasa://* ]]; then
-            printf '%s#%s\n' "${row%%#*}" "$(encode "$name-$user")"
-            found=1
-            break
-          fi
-        done <<< "$links"
-        if (( ! found )); then warn "无法生成该用户链接，请检查核心版本与公网地址"; fi
       else
-        show_link || warn "无法生成链接"
+        print_links "$user" || warn "暂无可用链接"
       fi
       printf '\n'
     fi
@@ -96,7 +85,7 @@ check_service() {
   else
     grep -Fxq "EnvironmentFile=$conf" "$unit" && ! grep -Fq ' -peers ' "$unit" || die "服务配置不匹配"
   fi
-    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-8]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams( -peers /etc/tsubasa/peers[.]toml)?$' "$unit" ||
+    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-9]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams( -peers /etc/tsubasa/peers[.]toml)?$' "$unit" ||
     die "服务配置与本脚本不匹配，已取消操作"
   [[ $(systemctl show -p FragmentPath --value tsubasa.service) == "$unit" ]] || die "服务来源异常"
 }
@@ -106,7 +95,7 @@ check_service() {
     sleep 3
     systemctl is-active --quiet tsubasa.service || return 1
     pid=$(systemctl show -p MainPID --value tsubasa.service) || return 1
-    [[ $pid =~ ^[1-9][0-8]*$ ]] && ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
   }
 
 mode='' version=''
@@ -202,7 +191,7 @@ while (($#)); do
       [[ -z $mode ]] || die "请只选择一种操作"
       mode=$1 ;;
     --version)
-      [[ -z $version && ${2:-} =~ ^v?[0-8]+([.][0-8]+)+$ ]] || die "版本示例：--version 300.04"
+      [[ -z $version && ${2:-} =~ ^v?[0-9]+([.][0-9]+)+$ ]] || die "版本示例：--version 300.04"
       version=${2#v}
       shift ;;
     --host|--name|--port)
@@ -222,21 +211,41 @@ if [[ $mode == --update || $mode == --verify ]]; then
   [[ -z $host$name$port ]] || die "此操作只支持 --version"
 fi
 [[ $mode != --show-link || -z $version ]] || die "查看链接时不能指定版本"
-valid_port() { [[ $1 =~ ^[1-9][0-8]{0,4}$ ]] && ((10#$1 <= 65535)); }
+valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$1 <= 65535)); }
 ipv4() {
   local a b c d
-  [[ $1 =~ ^([0-8]{1,3}\.){3}[0-8]{1,3}$ ]] || return 1
+  [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
   IFS=. read -r a b c d <<< "$1"
   ((10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255))
 }
+ipv6() {
+  local v=$1 part tail
+  local -a groups
+  if [[ $v == *.* ]]; then
+    tail=${v##*:}
+    ipv4 "$tail" || return 1
+    v=${v%:*}:0:0
+  fi
+  [[ $v == *:* && $v =~ ^[0-9a-fA-F:]+$ && $v != *:::* ]] || return 1
+  [[ $v != :* || $v == ::* ]] && [[ $v != *: || $v == *:: ]] || return 1
+  if [[ $v == *::* ]]; then
+    [[ ${v#*::} != *::* ]] || return 1
+  fi
+  read -ra groups <<< "${v//:/ }"
+  for part in "${groups[@]}"; do
+    [[ ${#part} -le 4 ]] || return 1
+  done
+  if [[ $v == *::* ]]; then (( ${#groups[@]} < 8 )); else (( ${#groups[@]} == 8 )); fi
+}
 valid_host() {
+  if [[ $1 == *:* ]]; then ipv6 "$1"; return; fi
   local label
   local -a labels
-  if [[ $1 =~ ^[0-8.]+$ ]]; then ipv4 "$1"; return; fi
+  if [[ $1 =~ ^[0-9.]+$ ]]; then ipv4 "$1"; return; fi
   [[ ${#1} -le 253 && $1 != *. && $1 == *.* && $1 != *..* ]] || return 1
   IFS=. read -ra labels <<< "$1"
   for label in "${labels[@]}"; do
-    [[ $label =~ ^[a-zA-Z0-8]([a-zA-Z0-8-]{0,61}[a-zA-Z0-8])?$ ]] || return 1
+    [[ $label =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || return 1
   done
 }
 encode() {
@@ -244,42 +253,95 @@ encode() {
   for ((i=0;i<${#1};i++)); do
     char=${1:i:1}
     case $char in
-      [a-zA-Z0-8.~_-]) printf '%s' "$char" ;;
+      [a-zA-Z0-9.~_-]) printf '%s' "$char" ;;
       *) printf '%%%02X' "'$char" ;;
     esac
   done
 }
-resolve_addr() {
-  local url
-  addr=$host
-  if [[ -z $addr ]]; then
-    for url in https://api.ipify.org https://ipv4.icanhazip.com; do
-      addr=$(curl -q -4fsS --noproxy '*' --max-time 6 --max-filesize 64 "$url" 2>/dev/null) || { addr=''; continue; }
-      if ipv4 "$addr"; then break; fi
-    done
-    ipv4 "$addr" || { echo '无法获取公网 IPv4，请用 --show-link --host 公网IP 重试。' >&2; return 1; }
+public_address() {
+  local family=$1 url value
+  for url in "https://api${family}.ipify.org" "https://ipv${family}.icanhazip.com"; do
+    if [[ $url == https://api4.ipify.org ]]; then url=https://api.ipify.org; fi
+    value=$(curl -q "-${family}fsS" --noproxy '*' --proto '=https' --connect-timeout 3 --max-time 5 --max-filesize 64 "$url" 2>/dev/null) || continue
+    if [[ $family == 4 ]]; then
+      ipv4 "$value" || continue
+    else
+      ipv6 "$value" && [[ $value =~ ^[23] ]] || continue
+    fi
+    printf '%s' "$value"
+    return 0
+  done
+  return 1
+}
+# Resolve once per screen. A command-line --host always overrides discovery.
+prepare_links() {
+  local v4='' v6='' domain='' addr family
+  endpoints=() families=() batches=()
+  if [[ -n $host ]]; then
+    if ipv4 "$host"; then v4=$host
+    elif ipv6 "$host"; then v6=$host
+    else domain=$host; fi
   fi
+  if [[ -z $host || ( $mode == --menu && -z $host_override ) ]]; then
+    [[ -n $v4 ]] || v4=$(public_address 4) || v4=''
+    [[ -n $v6 ]] || v6=$(public_address 6) || v6=''
+  fi
+  for family in 域名 IPv4 IPv6; do
+    case $family in
+      域名) addr=$domain ;;
+      IPv4) addr=$v4 ;;
+      IPv6) addr=$v6 ;;
+    esac
+    [[ -n $addr ]] || continue
+    if [[ $family == IPv6 ]]; then addr="[$addr]"; fi
+    if [[ $has_peers == 1 ]]; then
+      local batch
+      if ! batch=$(peer_link "$bin" "$peers" "$addr:$port"); then
+        warn "$family 链接生成失败"
+        continue
+      fi
+      batches+=("$batch")
+    fi
+    endpoints+=("$addr")
+    families+=("$family")
+  done
+  (( ${#endpoints[@]} )) || { warn "无法生成链接，请用 --host 指定公网地址"; return 1; }
+}
+print_links() {
+  local account=$1 j who row uri tag found=0
+  for j in "${!endpoints[@]}"; do
+    tag=$name
+    if ((has_peers)); then
+      tag="$name-$account"
+      uri=''
+      while read -r who row; do
+        if [[ $who == "$account" && $row == tsubasa://* ]]; then
+          uri=${row%%#*}
+          break
+        fi
+      done <<< "${batches[j]}"
+      [[ -n $uri ]] || continue
+    else
+      uri="tsubasa://$key@${endpoints[j]}:$port?transport=udp&obfs=tls"
+    fi
+    if (( ${#endpoints[@]} > 1 )); then tag="$tag-${families[j]}"; fi
+    printf '  %s%s%s  %s\n%s#%s\n' "$cyan" "${families[j]}" "$reset" "${endpoints[j]}" "$uri" "$(encode "$tag")"
+    found=1
+  done
+  ((found))
 }
 show_link() {
-  local addr
-  resolve_addr || return 1
-  if [[ $mode == install ]]; then printf '  节点地址    %s\n' "$addr"; section '节点导入链接'; fi
-  if grep -Fq " -peers $peers" "$unit"; then
-    local links row
-    links=$(peer_link "$bin" "$peers" "$addr") || return 1
-    while read -r who row; do
-      if [[ $who == "$user" && $row == tsubasa://* ]]; then
-        printf '仅交给 %s 本人，链接包含密码：\n%s#%s\n' "$user" "${row%%#*}" "$(encode "$name-$user")"
-        return 0
-      fi
-    done <<< "$links"
-    return 1
-  fi
-  printf 'Yamabiko 导入链接（包含密码，请勿分享）\n'
-  printf 'tsubasa://%s@%s:%s?transport=udp&obfs=tls#%s\n' "$key" "$addr" "$port" "$(encode "$name")"
+  local -a endpoints families batches
+  local has_peers=0
+  if grep -Fq " -peers $peers" "$unit"; then has_peers=1; fi
+  prepare_links || return 1
+  warn "导入链接包含密码，请仅交给账号本人"
+  print_links "${user:-owner}"
 }
+host_override=$host
+if [[ $host == \[*:*\] ]]; then host=${host:1:-1}; fi
 [[ -z $port ]] || valid_port "$port" || die "端口须为 1 到 65535 的整数"
-[[ -z $host ]] || valid_host "$host" || die "请填写 IPv4 或域名，不含协议和端口"
+[[ -z $host ]] || valid_host "$host" || die "请填写 IPv4、IPv6 或域名，不含协议和端口"
 [[ ! $name =~ [[:cntrl:]] ]] || die "名称不能含控制字符"
 peer_link() {
   env -u TSUBASA_PASSWORD "$1" -mode server -listen ":$port" -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams -peers "$2" -link "$3"
@@ -297,11 +359,11 @@ menu() {
     {
       read -r line && [[ $line == "$header" ]] || die "非菜单管理的用户文件"
       while IFS= read -r line; do
-        [[ $line =~ ^\[([a-z][a-z0-8_]{0,23})\]$ ]] || die "用户名格式异常"
+        [[ $line =~ ^\[([a-z][a-z0-9_]{0,23})\]$ ]] || die "用户名格式异常"
         users+=("${BASH_REMATCH[1]}")
-        read -r line && [[ $line =~ ^password\ =\ \"([0-8a-fA-F]{64})\"$ ]] || die "密码格式异常"
+        read -r line && [[ $line =~ ^password\ =\ \"([0-9a-fA-F]{64})\"$ ]] || die "密码格式异常"
         keys+=("${BASH_REMATCH[1]}")
-        read -r line && [[ $line =~ ^ips\ =\ \[\"10[.]9[.]0[.]([0-8]{1,3})\"\]$ ]] || die "地址格式异常"
+        read -r line && [[ $line =~ ^ips\ =\ \[\"10[.]9[.]0[.]([0-9]{1,3})\"\]$ ]] || die "地址格式异常"
         ips+=("${BASH_REMATCH[1]}")
         read -r line || die "用户文件不完整"
         case $line in
@@ -399,7 +461,7 @@ menu() {
       list_users
       read -rp "  $verb · 输入编号或用户名，0 返回：" user || exit 0
       [[ $user != 0 ]] || { again=0; continue; }
-      if [[ $user =~ ^[1-9][0-8]?$ ]]; then
+      if [[ $user =~ ^[1-9][0-9]?$ ]]; then
         selected=$user n=0
         for i in "${!users[@]}"; do
           n=$((n+1))
@@ -407,7 +469,7 @@ menu() {
         done
       fi
     fi
-    [[ $user =~ ^[a-z][a-z0-8_]{0,23}$ ]] || { warn "编号或用户名无效"; continue; }
+    [[ $user =~ ^[a-z][a-z0-9_]{0,23}$ ]] || { warn "编号或用户名无效"; continue; }
     idx=''
     for i in "${!users[@]}"; do
       if [[ ${users[i]} == "$user" ]]; then idx=$i; fi
@@ -484,11 +546,11 @@ if [[ $mode == --show-link || $mode == --menu ]]; then
   [[ -z $host ]] || valid_host "$host" || die "保存的主机名无效"
   key=''
   while IFS= read -r line || [[ -n $line ]]; do
-    if [[ $line =~ ^TSUBASA_PASSWORD=([a-fA-F0-8]{64})$ ]]; then key=${BASH_REMATCH[1]}; fi
+    if [[ $line =~ ^TSUBASA_PASSWORD=([a-fA-F0-9]{64})$ ]]; then key=${BASH_REMATCH[1]}; fi
   done < "$conf"
   [[ -n $key ]] || die "未找到本脚本生成的密码"
   while IFS= read -r line || [[ -n $line ]]; do
-    if [[ $line == ExecStart=* && $line =~ [[:space:]]-listen[[:space:]]+:([0-8]+)([[:space:]]|$) ]]; then port=${BASH_REMATCH[1]}; fi
+    if [[ $line == ExecStart=* && $line =~ [[:space:]]-listen[[:space:]]+:([0-9]+)([[:space:]]|$) ]]; then port=${BASH_REMATCH[1]}; fi
   done < "$unit"
   valid_port "$port" || die "无法识别服务端口"
   if [[ $mode == --menu ]]; then menu; exit 0; fi
@@ -513,7 +575,7 @@ fetch() {
   if [[ -z $version ]]; then
     url=$(download -o /dev/null -w '%{url_effective}' "$releases/latest")
     version=${url##*/v}
-    [[ $url == "$releases/tag/v$version" && $version =~ ^[0-8]+([.][0-8]+)+$ ]] || die "无法识别稳定版，请指定 --version"
+    [[ $url == "$releases/tag/v$version" && $version =~ ^[0-9]+([.][0-9]+)+$ ]] || die "无法识别稳定版，请指定 --version"
   fi
   ok "目标版本 $version · $arch"
   if [[ $mode == install ]]; then step 5 "下载核心并校验 SHA-256"; fi
@@ -550,7 +612,7 @@ if [[ $mode == --update ]]; then
   check_service
   [[ ! -L /etc/tsubasa ]] || die "配置路径异常"
   systemctl is-active --quiet tsubasa.service || die "请先启动原服务"
-  port=$(sed -nE 's/^ExecStart=.* -listen :([0-8]+) .*/\1/p' "$unit")
+  port=$(sed -nE 's/^ExecStart=.* -listen :([0-9]+) .*/\1/p' "$unit")
   valid_port "$port" || die "无法识别端口"
   fetch
   if ((managed)); then
