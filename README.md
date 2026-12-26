@@ -16,9 +16,23 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --update
 ```
 
-## ③ 查看 Yamabiko 节点导入链接
+## ③ 多用户管理菜单
 
-在已安装的 VPS 上执行。只读取配置，不重装、不重启、不修改密码。
+在 VPS 的 SSH 终端用 root 执行。需要支持 `-peers` 和 `-link` 的核心（如 312.25），旧版请先检查客户端兼容性并更新。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --menu
+```
+
+输入 **1** 添加用户（如 alice），输入 **yes** 确认，再选 **2** 输入用户名查看专属链接。**3** 停用，**4** 启用，**5** 重置密码，**6** 删除，**0** 退出。菜单一直占用管理锁，更新或卸载前请退出。
+
+- 首次确认添加时切换为独立账号。共用一个 UDP 端口，最多 64 个账号（含停用账号和保留账号 owner）。修改账号会重启服务，所有用户短暂断线。
+- 原密码归 owner，隧道地址固定为 10.9.0.2/24，菜单禁止修改该账号。原密码若曾共享，持有人仍可使用 owner。每台设备建议单独建号，使用对应链接重新导入，TUN 地址须与菜单一致。
+- 用户表保存在 /etc/tsubasa/peers.toml，包含明文密码，请勿公开或手动改格式。多用户模式下请勿回退至不支持该配置的版本。
+
+## ④ 查看 Yamabiko 节点导入链接
+
+在已安装的 VPS 上执行。多用户模式默认显示 owner 的链接，其他账号请用菜单。只读取配置，不重装、不重启、不修改密码。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --show-link
@@ -29,10 +43,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 
 复制整条链接，在 **Yamabiko GUI → Settings** 的节点编辑区粘贴并保存。按界面提示重启核心，保留本机的 `socks-listen` 和 `control` 设置。
 
-## ④ 一键卸载
+## ⑤ 一键卸载
 
 > [!WARNING]
-> 请在目标 VPS 上以 **root** 单独执行。**无需二次确认**，会立即断开连接并删除节点密码。如需保留配置，请改用下方「服务管理」中的停止命令。
+> 请在目标 VPS 上以 **root** 单独执行。**无需二次确认**，会立即断开连接并删除所有用户和节点密码。如需保留配置，请改用下方「服务管理」中的停止命令。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --uninstall
@@ -69,7 +83,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 
 脚本使用上游同一版本的 SHA256SUMS 清单校验安装包，缺少校验值或校验失败即退出，只安装 `tsubasa-tun`。检测到同名服务、程序或配置时会退出，保留现有安装。商业使用前请确认上游授权。
 
-服务以单客户端网关模式运行，启用 TUN、转发、NAT、FEC、混淆和 TCP streams，并随系统启动。只想验证下载包时，可在安装命令末尾加上 `--verify`。
+服务默认以单客户端网关模式运行，启用 TUN、转发、NAT、FEC、混淆和 TCP streams，并随系统启动。只想验证下载包时，可在安装命令末尾加上 `--verify`。
 
 ## 自定义节点
 
