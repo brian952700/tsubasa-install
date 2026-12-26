@@ -6,6 +6,28 @@ set +x
 conf=/etc/tsubasa/tun.env
 unit=/etc/systemd/system/tsubasa.service
 meta=/etc/tsubasa/node
+peers=/etc/tsubasa/peers.toml
+check_service() {
+  managed=0
+  if grep -Fxq "UnsetEnvironment=TSUBASA_PASSWORD" "$unit" && grep -Fq " -peers $peers" "$unit"; then
+    [[ -f $peers && ! -L $peers ]] && grep -Fxq '# tsubasa-install peers v1' "$peers" || die "用户文件异常"
+    managed=1
+  else
+    grep -Fxq "EnvironmentFile=$conf" "$unit" && ! grep -Fq ' -peers ' "$unit" || die "服务配置不匹配"
+  fi
+    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-9]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams( -peers /etc/tsubasa/peers[.]toml)?$' "$unit" ||
+    die "服务配置与本脚本不匹配，已取消操作"
+  [[ $(systemctl show -p FragmentPath --value tsubasa.service) == "$unit" ]] || die "服务来源异常"
+}
+  healthy() {
+    local pid
+    systemctl restart tsubasa.service || return 1
+    sleep 3
+    systemctl is-active --quiet tsubasa.service || return 1
+    pid=$(systemctl show -p MainPID --value tsubasa.service) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
+  }
+
 mode='' version=''
 host='' name='' port=''
 bin=/usr/local/bin/tsubasa-tun
@@ -25,13 +47,11 @@ if [[ ${1:-} == --uninstall && $# == 1 ]]; then
     echo "未发现本脚本安装的 Tsubasa，无需卸载。"
     exit 0
   fi
-  grep -Fxq "EnvironmentFile=$conf" "$unit" &&
-    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-9]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams$' "$unit" ||
-    die "服务配置与本脚本不匹配，已取消操作"
-  [[ $(systemctl show -p FragmentPath --value tsubasa.service) == "$unit" ]] || die "服务来源异常"
+  check_service
   systemctl disable --now tsubasa.service
   state=$(systemctl show -p ActiveState --value tsubasa.service)
   [[ $state == inactive || $state == failed ]] || die "服务尚未停止，已保留文件"
+  if ((managed)); then rm -f -- "$peers"; fi
   rm -f -- "$bin" "$conf" "$meta" "$unit"
   if [[ -d /etc/tsubasa ]]; then
     rmdir /etc/tsubasa 2>/dev/null || echo "已保留非空或无法移除的配置目录"
@@ -43,7 +63,7 @@ fi
 while (($#)); do
   case $1 in
     --uninstall) die "--uninstall 必须单独使用" ;;
-    install|--show-link|--verify|--update)
+    install|--menu|--show-link|--verify|--update)
       [[ -z $mode ]] || die "请只选择一种操作"
       mode=$1 ;;
     --version)
@@ -58,7 +78,7 @@ while (($#)); do
         --port) port=$2 ;;
       esac
       shift ;;
-    *) die "用法：bash install.sh [--show-link | --verify | --update | --uninstall] [--version 版本] [--name 名称] [--host 地址] [--port 端口]" ;;
+    *) die "用法：bash install.sh [--menu | --show-link | --verify | --update | --uninstall] [--version 版本] [--name 名称] [--host 地址] [--port 端口]" ;;
   esac
   shift
 done
@@ -103,13 +123,132 @@ show_link() {
     done
     ipv4 "$addr" || { echo '无法获取公网 IPv4，请用 --show-link --host 公网IP 重试。' >&2; return 1; }
   fi
+  if grep -Fq " -peers $peers" "$unit"; then
+    local links row
+    links=$(peer_link "$bin" "$peers" "$addr") || return 1
+    while read -r who row; do
+      if [[ $who == "$user" && $row == tsubasa://* ]]; then
+        printf '仅交给 %s 本人，链接包含密码：\n%s#%s\n' "$user" "${row%%#*}" "$(encode "$name-$user")"
+        return 0
+      fi
+    done <<< "$links"
+    return 1
+  fi
   printf 'Yamabiko 导入链接（包含密码，请勿分享）\n'
   printf 'tsubasa://%s@%s:%s?transport=udp&obfs=tls#%s\n' "$key" "$addr" "$port" "$(encode "$name")"
 }
 [[ -z $port ]] || valid_port "$port" || die "端口须为 1 到 65535 的整数"
 [[ -z $host ]] || valid_host "$host" || die "请填写 IPv4 或域名，不含协议和端口"
 [[ ! $name =~ [[:cntrl:]] ]] || die "名称不能含控制字符"
-if [[ $mode == --show-link ]]; then
+peer_link() {
+  env -u TSUBASA_PASSWORD "$1" -mode server -listen ":$port" -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams -peers "$2" -link "$3"
+}
+menu() {
+  local action user i idx ip ans line link multi=0
+  local -a users=(owner) keys=("$key") ips=(2) disabled=(0)
+  local header='# tsubasa-install peers v1'
+  [[ -t 0 ]] || die "请在交互式终端运行菜单"
+  systemctl is-active --quiet tsubasa.service || die "请先启动服务"
+  if grep -Fq " -peers $peers" "$unit"; then
+    multi=1
+    [[ -f $peers && ! -L $peers ]] || die "用户文件异常"
+    users=() keys=() ips=() disabled=()
+    {
+      read -r line && [[ $line == "$header" ]] || die "非菜单管理的用户文件"
+      while IFS= read -r line; do
+        [[ $line =~ ^\[([a-z][a-z0-9_]{0,23})\]$ ]] || die "用户名格式异常"
+        users+=("${BASH_REMATCH[1]}")
+        read -r line && [[ $line =~ ^password\ =\ \"([0-9a-fA-F]{64})\"$ ]] || die "密码格式异常"
+        keys+=("${BASH_REMATCH[1]}")
+        read -r line && [[ $line =~ ^ips\ =\ \[\"10[.]9[.]0[.]([0-9]{1,3})\"\]$ ]] || die "地址格式异常"
+        ips+=("${BASH_REMATCH[1]}")
+        read -r line || die "用户文件不完整"
+        case $line in
+          '# enabled') disabled+=(0) ;;
+          'refuse = "disabled"') disabled+=(1) ;;
+          *) die "用户状态异常" ;;
+        esac
+      done
+    } < "$peers"
+    [[ ${users[0]:-} == owner && ${keys[0]} == "$key" ]] || die "原账号不一致"
+  else
+    [[ ! -e $peers && ! -L $peers ]] || die "已存在其他用户文件，保留并退出"
+  fi
+  tmpdir=$(mktemp -d /etc/tsubasa/.menu.XXXXXXXX)
+  trap 'rm -rf -- "$tmpdir"' EXIT
+  while :; do
+    echo "Tsubasa 用户管理  UDP $port  共 ${#users[@]}/64"
+    for i in "${!users[@]}"; do
+      state=启用
+      if ((disabled[i])); then state=停用; fi
+      printf '%-24s 10.9.0.%-3s %s\n' "${users[i]}" "${ips[i]}" "$state"
+    done
+    echo "1 添加  2 查看链接  3 停用  4 启用  5 重置密码  6 删除  0 退出"
+    read -rp '选择：' action || exit 0
+    case $action in 0) exit 0 ;; [1-6]) ;; *) continue ;; esac
+    read -rp '用户名（小写字母开头，可含数字和下划线，最多24位）：' user || exit 0
+    [[ $user =~ ^[a-z][a-z0-9_]{0,23}$ ]] || continue
+    idx=''
+    for i in "${!users[@]}"; do
+      if [[ ${users[i]} == "$user" ]]; then idx=$i; fi
+    done
+    if [[ $action == 1 ]]; then
+      [[ -z $idx && ${#users[@]} -lt 64 ]] || { echo "重名或已满"; continue; }
+      for ((ip=3;ip<=65;ip++)); do
+        [[ " ${ips[*]} " == *" $ip "* ]] || break
+      done
+      users+=("$user") ips+=("$ip") disabled+=(0)
+      keynew=$(openssl rand -hex 32)
+      keys+=("$keynew")
+    else
+      [[ -n $idx ]] || { echo "用户不存在"; continue; }
+      if [[ $action == 2 ]]; then
+        if ((disabled[idx])); then echo "用户已停用"; continue; fi
+        show_link || echo "无法生成链接"
+        continue
+      fi
+      [[ $user != owner ]] || { echo "保留原账号，不能修改"; continue; }
+      case $action in
+        3) disabled[idx]=1 ;;
+        4) disabled[idx]=0 ;;
+        5) keys[idx]=$(openssl rand -hex 32) ;;
+        6) unset 'users[idx]' 'keys[idx]' 'ips[idx]' 'disabled[idx]' ;;
+      esac
+    fi
+    {
+      echo "$header"
+      for i in "${!users[@]}"; do
+        printf '[%s]\npassword = "%s"\nips = ["10.9.0.%s"]\n' "${users[i]}" "${keys[i]}" "${ips[i]}"
+        if ((disabled[i])); then echo 'refuse = "disabled"'; else echo '# enabled'; fi
+      done
+    } > "$tmpdir/new"
+    peer_link "$bin" "$tmpdir/new" 127.0.0.1 >/dev/null || die "核心不支持该用户配置，请先 --update"
+    if (( ! multi )); then echo "首次添加将切换为独立账号，原密码归 owner，TUN 地址为 10.9.0.2/24。"; fi
+    read -rp "应用操作 $action 到 $user 并重启服务？输入 yes 确认，其他输入退出：" ans || exit 0
+    [[ $ans == yes ]] || exit 0
+    cp -p "$unit" "$tmpdir/unit"
+    if ((multi)); then cp -p "$peers" "$tmpdir/old"; fi
+    mv "$tmpdir/new" "$peers"
+    if (( ! multi )); then
+      sed -i -e 's|^EnvironmentFile=.*|UnsetEnvironment=TSUBASA_PASSWORD|' -e "s| -streams$| -streams -peers $peers|" "$unit"
+    fi
+    if ! systemctl daemon-reload || ! healthy; then
+      cp -p "$tmpdir/unit" "$unit"
+      if ((multi)); then mv "$tmpdir/old" "$peers"; else rm -f -- "$peers"; fi
+      systemctl daemon-reload
+      healthy || die "恢复后服务异常，请检查日志"
+      die "服务启动失败，已恢复原配置"
+    fi
+    multi=1
+    echo "已保存。选择 2 查看链接。"
+  done
+}
+if [[ $mode == --show-link || $mode == --menu ]]; then
+  if [[ $mode == --menu ]]; then
+    [[ -z $name$version && $EUID == 0 && ! -L /etc/tsubasa && ! -L $unit && ! -L $conf && ! -L $bin ]] || die "请用 root 运行 --menu，仅可附加 --host，并检查配置路径"
+    lock_service
+    check_service
+  fi
   [[ $EUID == 0 && -r $conf && -r $unit ]] || die "请在已安装本脚本服务的机器上以 root 运行"
   [[ -z $port ]] || die "--show-link 自动读取服务端口，请勿指定 --port"
   if [[ -f $meta ]]; then
@@ -128,6 +267,8 @@ if [[ $mode == --show-link ]]; then
     if [[ $line == ExecStart=* && $line =~ [[:space:]]-listen[[:space:]]+:([0-9]+)([[:space:]]|$) ]]; then port=${BASH_REMATCH[1]}; fi
   done < "$unit"
   valid_port "$port" || die "无法识别服务端口"
+  if [[ $mode == --menu ]]; then menu; exit 0; fi
+  user=owner
   show_link || exit 1
   exit 0
 fi
@@ -179,27 +320,19 @@ if [[ $mode == --update ]]; then
   for path in "$bin" "$unit" "$conf"; do
     [[ -f $path && ! -L $path ]] || die "缺少原安装或路径异常：$path"
   done
-  grep -Fxq "EnvironmentFile=$conf" "$unit" &&
-    grep -Eq '^ExecStart=/usr/local/bin/tsubasa-tun -mode server -listen :[0-9]+ -tun-addr 10[.]9[.]0[.]1/24 -gateway -fec -obfs -streams$' "$unit" ||
-    die "服务配置与本脚本不匹配，已取消操作"
-  [[ $(systemctl show -p FragmentPath --value tsubasa.service) == "$unit" ]] || die "服务来源异常"
+  check_service
   [[ ! -L /etc/tsubasa ]] || die "配置路径异常"
   systemctl is-active --quiet tsubasa.service || die "请先启动原服务"
   port=$(sed -nE 's/^ExecStart=.* -listen :([0-9]+) .*/\1/p' "$unit")
   valid_port "$port" || die "无法识别端口"
   fetch
+  if ((managed)); then
+    peer_link "$tmp/$pkg/tsubasa-tun" "$peers" 127.0.0.1 >/dev/null || die "目标版本无法读取用户配置，取消更新"
+  fi
   if cmp -s "$bin" "$tmp/$pkg/tsubasa-tun"; then
     echo "已经是目标版本，无需重启。"
     exit 0
   fi
-  healthy() {
-    local pid
-    systemctl restart tsubasa.service || return 1
-    sleep 3
-    systemctl is-active --quiet tsubasa.service || return 1
-    pid=$(systemctl show -p MainPID --value tsubasa.service) || return 1
-    [[ $pid =~ ^[1-9][0-9]*$ ]] && ss -Hlunp "sport = :$port" | grep -F "pid=$pid," >/dev/null
-  }
   stage=$(mktemp -d /usr/local/bin/.tsubasa.XXXXXXXX)
   trap 'rm -rf -- "$tmp" "$stage"' EXIT
   install -m 755 "$tmp/$pkg/tsubasa-tun" "$stage/new"
