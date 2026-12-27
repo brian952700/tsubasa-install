@@ -37,6 +37,7 @@ service_info() {
     *) printf '  服务状态    %s%s%s\n' "$red" "${status:-未知}" "$reset" ;;
   esac
   printf '  开机自启    %s%s\n  监听端口    %s / UDP\n' "$enabled" "$reset" "$port"
+  if [[ -n $public_port ]]; then printf '  公网映射    %s:%s / UDP\n' "${host:-自动}" "$public_port"; fi
   if [[ $status == active ]]; then
     since=$(systemctl show -p ActiveEnterTimestampMonotonic --value tsubasa.service 2>/dev/null || :)
     if [[ $since =~ ^[1-9][0-9]*$ && -r /proc/uptime ]]; then
@@ -99,7 +100,7 @@ check_service() {
   }
 
 mode='' version=''
-host='' name='' port=''
+host='' name='' port='' public_port='' interactive=0
 bin=/usr/local/bin/tsubasa-tun
 admin=/usr/local/bin/tsubasa-admin
 shortcut=/usr/local/bin/ts
@@ -194,19 +195,23 @@ while (($#)); do
       [[ -z $version && ${2:-} =~ ^v?[0-9]+([.][0-9]+)+$ ]] || die "版本示例：--version 300.04"
       version=${2#v}
       shift ;;
-    --host|--name|--port)
+    --interactive|--nat) interactive=1 ;;
+    --host|--name|--port|--public-port)
       [[ -n ${2:-} ]] || die "$1 缺少参数"
       case $1 in
         --host) host=$2 ;;
         --name) name=$2 ;;
         --port) port=$2 ;;
+        --public-port) public_port=$2 ;;
       esac
       shift ;;
-    *) die "用法：bash install.sh [--menu | --show-link | --verify | --update | --uninstall] [--version 版本] [--name 名称] [--host 地址] [--port 端口]" ;;
+    *) die "用法：bash install.sh [--menu | --show-link | --verify | --update | --uninstall] [--version 版本] [--name 名称] [--host 地址] [--port 监听端口] [--public-port 公网端口] [--interactive | --nat]" ;;
   esac
   shift
 done
 mode=${mode:-install}
+[[ $interactive == 0 || $mode == install ]] || die "--interactive 仅用于安装"
+[[ -z $public_port || $mode == install || $mode == --show-link ]] || die "--public-port 仅用于安装或查看链接"
 if [[ $mode == --update || $mode == --verify ]]; then
   [[ -z $host$name$port ]] || die "此操作只支持 --version"
 fi
@@ -273,9 +278,82 @@ public_address() {
   done
   return 1
 }
+nat_hint() {
+  local route
+  route=$(ip -4 route get 1.1.1.1 2>/dev/null) || return 0
+  if [[ $route =~ [[:space:]]src[[:space:]](10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; then
+    warn "检测到内网或共享 IPv4，可能使用 NAT。请在服务商面板核对 UDP 公网地址和端口映射。"
+  fi
+}
+# Keep the first two lines compatible with existing installs.
+write_node() {
+  printf '%s\n%s\n' "$name" "$1" || return 1
+  if [[ -n $2 ]]; then printf '%s\n' "$2"; fi
+}
+ask_mapping() {
+  local ans
+  section 'UDP 监听与公网映射'
+  echo '  回车保留默认值。输入 - 恢复自动地址或端口跟随。'
+  echo '  IPv4 / 域名使用公网端口；独立 IPv6 直连使用监听端口。'
+  read -rp "  VPS 监听端口 [$port]：" ans || return 1
+  next_port=${ans:-$port}
+  valid_port "$next_port" || { warn "监听端口须为 1 到 65535"; return 1; }
+  read -rp "  公网 IPv4 或域名 [${host:-自动}]：" ans || return 1
+  next_host=${ans:-$host}
+  if [[ $next_host == - ]]; then next_host=''; fi
+  [[ -z $next_host ]] || valid_host "$next_host" || { warn "地址无效，请勿包含协议或端口"; return 1; }
+  read -rp "  公网 UDP 端口 [${public_port:-跟随监听端口}]：" ans || return 1
+  next_public=${ans:-$public_port}
+  if [[ $next_public == - ]]; then next_public=''; fi
+  [[ -z $next_public ]] || valid_port "$next_public" || { warn "公网端口须为 1 到 65535"; return 1; }
+  if [[ $next_host == *:* && -n $next_public ]]; then warn "独立 IPv6 使用监听端口，映射地址请用 IPv4 或域名"; return 1; fi
+  printf '  地址 %s · 公网 UDP %s → VPS UDP %s\n' "${next_host:-自动}" "${next_public:-$next_port}" "$next_port"
+  warn "映射和防火墙需自行在服务商及主机上配置。"
+}
+change_mapping() {
+  local next_port next_host next_public answer busy old=$port
+  if [[ -n $host_override ]]; then warn "请用 ts 重新打开菜单，不带临时 --host"; return; fi
+  if [[ -L $meta || ( -e $meta && ! -f $meta ) ]]; then warn "配置文件路径异常"; return; fi
+  nat_hint
+  ask_mapping || return 0
+  if [[ $next_port != "$port" ]]; then
+    [[ $status == active ]] || { warn "请先启动服务再修改监听端口"; return; }
+    busy=$(ss -Hlun "sport = :$next_port")
+    [[ -z $busy ]] || { warn "UDP $next_port 已占用"; return; }
+    warn "监听端口变化将重启服务，所有用户会短暂断线。"
+  elif [[ $next_host == "$host" && $next_public == "$public_port" ]]; then
+    echo "  配置未变化"; return
+  else
+    echo "  仅更新链接，不重启服务。"
+  fi
+  read -rp "  输入 yes 保存，其他输入取消：" answer || return 0
+  [[ $answer == yes ]] || return 0
+  write_node "$next_host" "$next_public" > "$tmpdir/node.next"
+  if [[ $next_port == "$port" ]]; then
+    mv -fT "$tmpdir/node.next" "$meta"
+  else
+    check_service
+    cp -p "$unit" "$tmpdir/service.old"
+    port=$next_port
+    if ! sed -i "/^ExecStart=/s/ -listen :$old / -listen :$port /" "$unit" ||
+       ! grep -Fq -- " -listen :$port " "$unit" ||
+       ! systemctl daemon-reload || ! healthy || ! mv -fT "$tmpdir/node.next" "$meta"; then
+      port=$old
+      cp -p "$tmpdir/service.old" "$unit"
+      systemctl daemon-reload
+      healthy || die "已还原原服务文件，请检查服务日志"
+      warn "端口切换失败，已恢复 UDP $port"
+      return
+    fi
+  fi
+  host=$next_host
+  public_port=$next_public
+  ok "已保存，选 2 获取新链接。原用户、密码和隧道 IP 保持不变。"
+}
+
 # Resolve once per screen. A command-line --host always overrides discovery.
 prepare_links() {
-  local v4='' v6='' domain='' addr family
+  local v4='' v6='' domain='' addr family external
   endpoints=() families=() batches=()
   if [[ -n $host ]]; then
     if ipv4 "$host"; then v4=$host
@@ -283,7 +361,11 @@ prepare_links() {
     else domain=$host; fi
   fi
   if [[ -z $host || ( $mode == --menu && -z $host_override ) ]]; then
-    [[ -n $v4 ]] || v4=$(public_address 4) || v4=''
+    if [[ -z $public_port || -z $domain ]]; then
+      [[ -n $v4 ]] || v4=$(public_address 4) || v4=''
+    fi
+    [[ -n $v6 ]] || v6=$(public_address 6) || v6=''
+  elif [[ -n $public_port && ( $mode == install || -z $host_override ) ]]; then
     [[ -n $v6 ]] || v6=$(public_address 6) || v6=''
   fi
   for family in 域名 IPv4 IPv6; do
@@ -293,10 +375,12 @@ prepare_links() {
       IPv6) addr=$v6 ;;
     esac
     [[ -n $addr ]] || continue
-    if [[ $family == IPv6 ]]; then addr="[$addr]"; fi
+    external=${public_port:-$port}
+    if [[ $family == IPv6 ]]; then addr="[$addr]"; external=$port; fi
+    addr="$addr:$external"
     if [[ $has_peers == 1 ]]; then
       local batch
-      if ! batch=$(peer_link "$bin" "$peers" "$addr:$port"); then
+      if ! batch=$(peer_link "$bin" "$peers" "$addr"); then
         warn "$family 链接生成失败"
         continue
       fi
@@ -322,7 +406,7 @@ print_links() {
       done <<< "${batches[j]}"
       [[ -n $uri ]] || continue
     else
-      uri="tsubasa://$key@${endpoints[j]}:$port?transport=udp&obfs=tls"
+      uri="tsubasa://$key@${endpoints[j]}?transport=udp&obfs=tls"
     fi
     if (( ${#endpoints[@]} > 1 )); then tag="$tag-${families[j]}"; fi
     printf '  %s%s%s  %s\n%s#%s\n' "$cyan" "${families[j]}" "$reset" "${endpoints[j]}" "$uri" "$(encode "$tag")"
@@ -338,6 +422,8 @@ show_link() {
   warn "导入链接包含密码，请仅交给账号本人"
   print_links "${user:-owner}"
 }
+[[ -z $public_port ]] || valid_port "$public_port" || die "公网端口无效"
+[[ $mode != install || $host != *:* || -z $public_port ]] || die "公网映射请使用 IPv4 或域名"
 host_override=$host
 if [[ $host == \[*:*\] ]]; then host=${host:1:-1}; fi
 [[ -z $port ]] || valid_port "$port" || die "端口须为 1 到 65535 的整数"
@@ -407,11 +493,13 @@ menu() {
     item 11 更新协议核心
     item 12 更新管理脚本
     item 13 '卸载 Tsubasa' "$red"
+    item 14 '修改端口与 NAT 映射' "$cyan"
     item 0 退出管理 "$dim"
     printf '\n'
-    read -rp '  请选择 [0-13]：' action || exit 0
+    read -rp '  请选择 [0-14]：' action || exit 0
     case $action in
       0) exit 0 ;;
+      14) change_mapping; continue ;;
       2) list_users links; continue ;;
       9) systemctl --no-pager --full status tsubasa.service || :; continue ;;
       10) journalctl -u tsubasa.service -n 50 --no-pager || warn "读取日志失败"; continue ;;
@@ -452,7 +540,7 @@ menu() {
         ( tsubasa_main "$op" )
         exit 0 ;;
       1|[3-5]) [[ $status == active ]] || { warn "请先选择 6 启动服务"; continue; } ;;
-      *) warn "请输入 0 到 13 的选项"; continue ;;
+      *) warn "请输入 0 到 14 的选项"; continue ;;
     esac
     verb=${verbs[action]}
     if [[ $action == 1 ]]; then
@@ -541,6 +629,8 @@ if [[ $mode == --show-link || $mode == --menu ]]; then
     mapfile -t saved < "$meta"
     name=${name:-${saved[0]:-}}
     host=${host:-${saved[1]:-}}
+    public_port=${public_port:-${saved[2]:-}}
+    [[ -z $public_port ]] || valid_port "$public_port" || die "保存的公网端口无效"
   fi
   name=${name:-Tsubasa}
   [[ -z $host ]] || valid_host "$host" || die "保存的主机名无效"
@@ -659,6 +749,14 @@ for c in curl openssl ip ss iptables sha256sum tar systemctl; do
   command -v "$c" >/dev/null || die "缺少 $c"
 done
 ok "依赖就绪"
+nat_hint
+if ((interactive)); then
+  [[ -t 0 ]] || die "交互安装请在终端用 bash <(curl ...) --nat"
+  ask_mapping || die "未完成端口设置"
+  port=$next_port host=$next_host public_port=$next_public
+  read -rp "  输入 yes 继续安装：" ans || exit 1
+  [[ $ans == yes ]] || exit 0
+fi
 step 3 "检查端口与路由"
 busy=$(ss -Hlun "sport = :$port")
 [[ -z $busy ]] || die "UDP $port 已占用"
@@ -681,7 +779,7 @@ rollback() {
 mkdir -m 700 /etc/tsubasa
 trap rollback ERR
 printf 'TSUBASA_PASSWORD=%s\n' "$key" > "$conf"
-printf '%s\n%s\n' "$name" "$host" > "$meta"
+write_node "$host" "$public_port" > "$meta"
 install -D -m 755 "$tmp/$pkg/tsubasa-tun" "$bin"
 cat > "$unit" <<UNIT
 [Unit]
