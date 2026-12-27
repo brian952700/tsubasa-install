@@ -100,7 +100,7 @@ check_service() {
   }
 
 mode='' version=''
-host='' name='' port='' public_port='' interactive=0
+host='' name='' port='' public_port='' interactive=0 direct=0 unattended=0
 bin=/usr/local/bin/tsubasa-tun
 admin=/usr/local/bin/tsubasa-admin
 shortcut=/usr/local/bin/ts
@@ -195,6 +195,8 @@ while (($#)); do
       [[ -z $version && ${2:-} =~ ^v?[0-9]+([.][0-9]+)+$ ]] || die "版本示例：--version 300.04"
       version=${2#v}
       shift ;;
+    --direct) direct=1 ;;
+    --non-interactive) unattended=1 ;;
     --interactive|--nat) interactive=1 ;;
     --host|--name|--port|--public-port)
       [[ -n ${2:-} ]] || die "$1 缺少参数"
@@ -205,12 +207,14 @@ while (($#)); do
         --public-port) public_port=$2 ;;
       esac
       shift ;;
-    *) die "用法：bash install.sh [--menu | --show-link | --verify | --update | --uninstall] [--version 版本] [--name 名称] [--host 地址] [--port 监听端口] [--public-port 公网端口] [--interactive | --nat]" ;;
+    *) die "用法：bash install.sh [--menu | --show-link | --verify | --update | --uninstall] [--version 版本] [--name 名称] [--host 地址] [--port 监听端口] [--public-port 公网端口] [--interactive | --nat | --direct | --non-interactive]" ;;
   esac
   shift
 done
 mode=${mode:-install}
-[[ $interactive == 0 || $mode == install ]] || die "--interactive 仅用于安装"
+[[ $mode == install ]] || (( !interactive && !direct && !unattended )) || die "网络模式仅用于安装"
+(( !interactive || (!direct && !unattended) )) || die "--nat 与 --direct 或 --non-interactive 冲突"
+(( !direct )) || [[ -z $public_port ]] || die "--direct 不支持 --public-port"
 [[ -z $public_port || $mode == install || $mode == --show-link ]] || die "--public-port 仅用于安装或查看链接"
 if [[ $mode == --update || $mode == --verify ]]; then
   [[ -z $host$name$port ]] || die "此操作只支持 --version"
@@ -280,8 +284,10 @@ public_address() {
 }
 nat_hint() {
   local route
+  suspect=0
   route=$(ip -4 route get 1.1.1.1 2>/dev/null) || return 0
   if [[ $route =~ [[:space:]]src[[:space:]](10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; then
+    suspect=1
     warn "检测到内网或共享 IPv4，可能使用 NAT。请在服务商面板核对 UDP 公网地址和端口映射。"
   fi
 }
@@ -749,14 +755,43 @@ for c in curl openssl ip ss iptables sha256sum tar systemctl; do
   command -v "$c" >/dev/null || die "缺少 $c"
 done
 ok "依赖就绪"
-nat_hint
-if ((interactive)); then
-  [[ -t 0 ]] || die "交互安装请在终端用 bash <(curl ...) --nat"
-  ask_mapping || die "未完成端口设置"
-  port=$next_port host=$next_host public_port=$next_public
-  read -rp "  输入 yes 继续安装：" ans || exit 1
-  [[ $ans == yes ]] || exit 0
-fi
+auto_network() {
+  local ans detected v6
+  if ((direct)); then ok "普通 VPS 模式 · UDP $port"; return; fi
+  nat_hint
+  if ((interactive)); then
+    [[ -t 0 ]] || die "交互安装需要终端"
+    ask_mapping || die "未完成端口设置"
+    port=$next_port host=$next_host public_port=$next_public
+    read -rp "  输入 yes 继续安装：" ans || exit 1
+    [[ $ans == yes ]] || exit 0
+    return
+  fi
+  if [[ -n $public_port ]]; then ok "使用指定的公网 UDP $public_port → $port"; return; fi
+  if ((!suspect)); then ok "未检测到内网 IPv4，按普通 VPS 安装 · UDP $port"; return; fi
+  if ((unattended)) || [[ ! -t 0 || $host == *:* ]]; then
+    warn "沿用指定配置，公网端口跟随监听端口。可用 ts 第 14 项调整。"
+    return
+  fi
+  section '疑似 NAT · 请对照服务商的 UDP 映射'
+  detected=$host
+  if [[ -z $detected ]]; then detected=$(public_address 4) || detected=''; fi
+  echo '  出口地址可能与入口不同。若无需端口映射，输入 direct 按普通 VPS 安装。'
+  read -rp "  公网 IPv4 或域名 [${detected:-必填}]：" ans || exit 1
+  if [[ $ans == direct ]]; then return; fi
+  host=${ans:-$detected}
+  [[ -n $host && $host != *:* ]] && valid_host "$host" || die "请填写公网 IPv4 或域名"
+  read -rp "  公网 UDP 映射端口 [必填]：" public_port || exit 1
+  valid_port "$public_port" || die "映射端口须为 1 到 65535"
+  read -rp "  内部监听端口 [$port]：" ans || exit 1
+  port=${ans:-$port}
+  valid_port "$port" || die "监听端口须为 1 到 65535"
+  echo "  公网入口 $host:$public_port → VPS UDP $port"
+  if v6=$(public_address 6); then echo "  IPv6 直连候选 [$v6]:$port"; fi
+  read -rp "  确认安装？[Y/n] " ans || exit 1
+  case $ans in ''|y|Y|yes|YES) ;; *) exit 0 ;; esac
+}
+auto_network
 step 3 "检查端口与路由"
 busy=$(ss -Hlun "sport = :$port")
 [[ -z $busy ]] || die "UDP $port 已占用"
