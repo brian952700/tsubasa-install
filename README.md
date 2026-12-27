@@ -2,7 +2,7 @@
 
 **安装完成后，在 VPS 的 root 终端输入 `ts` 打开管理菜单。** 已有服务器想保留当前核心，直接使用「③」的仅更新菜单命令。
 
-## ① 一键安装
+## ① 一键安装（普通 VPS 和 NAT 机通用）
 
 使用 **root** 在新的 Debian / Ubuntu VPS 上安装上游最新稳定版。默认端口为 **UDP 15300**。安装分六步显示进度，完成后会列出服务状态、节点地址和导入链接。
 
@@ -10,11 +10,8 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh)
 ```
 
-**NAT 机交互安装**（需服务商提供 UDP 映射）
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --nat
-```
+- **普通 VPS** 直接安装，默认监听 UDP 15300。
+- **疑似 NAT** 在终端提示填写公网 IPv4 或域名、公网 UDP 映射端口和内部监听端口。请先在服务商面板建立 UDP 映射。若无需映射，在地址栏输入 `direct`。
 
 已有安装请用 `ts` → **12** 更新管理脚本，再运行 `ts` → **14** 设置映射，无需重装。
 
@@ -136,7 +133,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 
 ## NAT 机与独立 IPv6
 
-假设服务商将公网 **203.0.113.9 的 UDP 25000** 转发到 VPS 的 **UDP 15300**。交互安装时依次输入 `15300`、`203.0.113.9`、`25000`，核对后输入 `yes`。无人值守安装可用下面的命令，请替换示例地址和端口。
+假设服务商将公网 **203.0.113.9 的 UDP 25000** 转发到 VPS 的 **UDP 15300**。自动提示时依次输入 `203.0.113.9`、`25000`、`15300`，核对后按回车确认，输入 `n` 取消。公网端口必填，地址默认值可能只是出口 IP。若地址未探测到，请手填。无人值守安装可用下面的命令，请替换示例地址和端口。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/main/install.sh) --port 15300 --host 203.0.113.9 --public-port 25000
@@ -147,9 +144,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 | 共享 IPv4 或指向它的域名 | `203.0.113.9:25000` |
 | 探测到的独立公网 IPv6（示例） | `[2001:db8::9]:15300` |
 
-- 脚本根据 IPv4 路由源地址提示可能存在 NAT。请以商家面板为准，手动建立 UDP 映射并放行防火墙。仅提供 TCP 映射的机器无法使用此 IPv4 入口。
+- 脚本根据 IPv4 路由源地址是否属于私网或共享地址段判断。独立公网 IP 的云主机也可能触发提示，未识别的 NAT 机可加 `--nat`。请以商家面板为准，手动建立 UDP 映射并放行防火墙。仅提供 TCP 映射的机器无法使用此 IPv4 入口。
 - 若使用域名且两种端口不同，请用只解析到映射 IPv4 的域名。独立 IPv6 请用单独的链接。即使内外端口相同，也可显式填写公网端口以启用 NAT 双栈链接。
 - 菜单 **14** 中回车保留当前值，地址栏输入 `-` 恢复自动探测，公网端口栏输入 `-` 恢复跟随监听端口。只改公网信息不会重启服务。更改监听端口会短暂断线，重启检查失败时尝试回滚。保存后选 **2** 重新获取链接，原用户、密码和隧道地址不变。
+
+指定 `--public-port` 后自动使用给定映射。标准输入不是终端或指定了 IPv6 地址时也会跳过自动提问。`--nat` 需要终端，不能与 `--direct` 或 `--non-interactive` 同用。
 
 ## 自定义节点
 
@@ -181,7 +180,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/tsubasa-install/
 | 参数 | 用途 |
 | --- | --- |
 | `--name` | 节点名称，默认为 `Tsubasa`。含空格时请加引号 |
-| `--interactive` / `--nat` | 在终端交互设置安装参数，默认安装仍无需输入 |
+| `--interactive` / `--nat` | 强制使用原交互流程，先填监听端口，再填公网地址、映射端口，输入 `yes` 确认 |
+| `--direct` | 强制普通 VPS 模式，不能与 `--public-port` 同用 |
+| `--non-interactive` | 无人值守，跳过交互。未指定公网端口时跟随监听端口 |
 | `--public-port` | IPv4 或域名的公网 UDP 端口，范围 1–65535。可在安装时保存或配合 `--show-link` 临时指定 |
 | `--port` | 仅安装时使用。查看链接时自动读取服务端口 |
 | `--host` | 公网 IPv4、IPv6 或域名，不含协议和端口。IPv6 可带方括号 |
